@@ -288,7 +288,10 @@ class TestClientSDK(unittest.TestCase):
         if origin in ("built-in", "frozen"):
             return
         real_origin = os.path.realpath(origin)
-        in_stdlib = real_origin.startswith(stdlib_dir + os.sep) or real_origin.startswith(plat_dir + os.sep)
+        allowed_roots = [stdlib_dir, plat_dir]
+        if sys.platform == "win32":
+            allowed_roots.append(os.path.realpath(os.path.join(sys.base_prefix, "DLLs")))
+        in_stdlib = any(real_origin.startswith(root + os.sep) for root in allowed_roots)
         self.assertTrue(in_stdlib, f"Non-stdlib import {top_name!r} ({real_origin}) in {py_path}")
         self.assertNotIn("site-packages", real_origin, f"Third-party import {top_name!r} in {py_path}")
         self.assertNotIn("dist-packages", real_origin, f"Third-party import {top_name!r} in {py_path}")
