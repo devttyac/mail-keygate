@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import copy
+import importlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SRC_DIR = os.path.join(REPO_ROOT, "src")
@@ -14,6 +16,8 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 import config as cfg_mod  # noqa: E402
+
+PYTHON_BIN = sys.executable if sys.platform == "win32" else "/usr/bin/python3"
 
 
 def _base_config() -> dict:
@@ -219,7 +223,7 @@ class TestConfigValidation(unittest.TestCase):
                 json.dump(_base_config(), f)
 
             script = os.path.join(SRC_DIR, "config.py")
-            base_cmd = ["/usr/bin/python3", "-I", "-B", script]
+            base_cmd = [PYTHON_BIN, "-I", "-B", script]
 
             res_val = subprocess.run(base_cmd + ["--validate", cfg_path], capture_output=True, text=True)
             self.assertEqual(res_val.returncode, 0, res_val.stderr)
@@ -262,6 +266,21 @@ class TestConfigValidation(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res_unknown.returncode, 2)
+
+    def test_windows_default_paths_use_program_data(self) -> None:
+        orig_platform = sys.platform
+        try:
+            with mock.patch.object(sys, "platform", "win32"), mock.patch.dict(
+                os.environ, {"ProgramData": r"D:\CustomProgramData"}, clear=False
+            ):
+                reloaded = importlib.reload(cfg_mod)
+                self.assertIn("CustomProgramData", reloaded.DEFAULT_CONFIG_PATH)
+                self.assertTrue(reloaded.DEFAULT_CONFIG_PATH.endswith("policies.json"))
+                self.assertIn("CustomProgramData", reloaded.DEFAULT_KEY_DIR)
+                self.assertTrue(reloaded.DEFAULT_KEY_DIR.endswith("keys"))
+        finally:
+            with mock.patch.object(sys, "platform", orig_platform):
+                importlib.reload(cfg_mod)
 
 
 if __name__ == "__main__":

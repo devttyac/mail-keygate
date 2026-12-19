@@ -13,6 +13,8 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SRC_DIR = os.path.join(REPO_ROOT, "src")
 SCRIPTS_DIR = os.path.join(REPO_ROOT, "scripts")
 LINUX_SCRIPTS_DIR = os.path.join(SCRIPTS_DIR, "linux")
+WINDOWS_SCRIPTS_DIR = os.path.join(SCRIPTS_DIR, "windows")
+PYTHON_BIN = sys.executable if sys.platform == "win32" else "/usr/bin/python3"
 ALL_SCRIPTS = [
     os.path.join(SCRIPTS_DIR, "install.sh"),
     os.path.join(SCRIPTS_DIR, "set-key.sh"),
@@ -20,6 +22,11 @@ ALL_SCRIPTS = [
     os.path.join(LINUX_SCRIPTS_DIR, "install.sh"),
     os.path.join(LINUX_SCRIPTS_DIR, "set-key.sh"),
     os.path.join(LINUX_SCRIPTS_DIR, "uninstall.sh"),
+]
+WINDOWS_SCRIPTS = [
+    os.path.join(WINDOWS_SCRIPTS_DIR, "install.ps1"),
+    os.path.join(WINDOWS_SCRIPTS_DIR, "set-key.ps1"),
+    os.path.join(WINDOWS_SCRIPTS_DIR, "uninstall.ps1"),
 ]
 
 
@@ -32,6 +39,8 @@ def _is_macos_sandboxed() -> bool:
 
 class TestLifecycleScripts(unittest.TestCase):
     def test_bash_syntax_all_six_scripts(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("POSIX bash syntax test runs on macOS/Linux")
         res = subprocess.run(["/bin/bash", "-n"] + ALL_SCRIPTS, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
 
@@ -49,7 +58,7 @@ class TestLifecycleScripts(unittest.TestCase):
             self.assertTrue(blocks, f"expected inline python3 -I -c snippet in {script_path}")
             for idx, code in enumerate(blocks):
                 res = subprocess.run(
-                    ["/usr/bin/python3", "-I", "-c", "import sys; compile(sys.stdin.read(), '<inline>', 'exec')"],
+                    [PYTHON_BIN, "-I", "-c", "import sys; compile(sys.stdin.read(), '<inline>', 'exec')"],
                     input=code,
                     capture_output=True,
                     text=True,
@@ -57,6 +66,8 @@ class TestLifecycleScripts(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, f"{script_path} block {idx}: {res.stderr}")
 
     def test_all_scripts_reject_dirty_env(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("POSIX bash env test runs on macOS/Linux")
         dirty_env = {"EVIL_INJECTED_VAR": "1"}
         for script_path in ALL_SCRIPTS:
             with self.subTest(script=os.path.relpath(script_path, REPO_ROOT)):
@@ -71,6 +82,8 @@ class TestLifecycleScripts(unittest.TestCase):
                 self.assertIn("environment variable", res.stderr.lower())
 
     def test_install_and_uninstall_reject_non_tty(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("POSIX bash tty test runs on macOS/Linux")
         for script_path in (
             os.path.join(SCRIPTS_DIR, "install.sh"),
             os.path.join(SCRIPTS_DIR, "uninstall.sh"),
@@ -92,6 +105,8 @@ class TestLifecycleScripts(unittest.TestCase):
                 )
 
     def test_install_rejects_unknown_argument(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("POSIX bash arg test runs on macOS/Linux")
         for script_path in (
             os.path.join(SCRIPTS_DIR, "install.sh"),
             os.path.join(LINUX_SCRIPTS_DIR, "install.sh"),
@@ -120,15 +135,16 @@ class TestLifecycleScripts(unittest.TestCase):
             self.assertIn("len(s) < 12", text)
             self.assertIn("accounts", text)
 
-            res = subprocess.run(
-                ["/bin/bash", "--noprofile", "--norc", script_path],
-                env={},
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(res.returncode, 2)
-            self.assertIn("usage", res.stderr.lower())
+            if sys.platform != "win32":
+                res = subprocess.run(
+                    ["/bin/bash", "--noprofile", "--norc", script_path],
+                    env={},
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 2)
+                self.assertIn("usage", res.stderr.lower())
 
     def test_installers_include_all_runtime_modules_including_redact(self) -> None:
         expected_py = {
@@ -279,6 +295,51 @@ class TestLifecycleScripts(unittest.TestCase):
             )
             self.assertNotEqual(r_port.returncode, 0)
             self.assertIn("failed validation", r_port.stderr.lower())
+
+    def test_windows_powershell_scripts_security_contracts(self) -> None:
+        for script_path in WINDOWS_SCRIPTS:
+            self.assertTrue(os.path.isfile(script_path), f"missing {script_path}")
+            with open(script_path, "r", encoding="utf-8") as f:
+                text = f.read()
+            self.assertIn("#Requires -RunAsAdministrator", text, script_path)
+            self.assertIn("Set-StrictMode -Version Latest", text, script_path)
+            self.assertIn("$ErrorActionPreference = 'Stop'", text, script_path)
+            self.assertNotIn("Invoke-Expression", text, script_path)
+            self.assertNotIn("Write-Host", text, script_path)
+
+        with open(os.path.join(WINDOWS_SCRIPTS_DIR, "install.ps1"), "r", encoding="utf-8") as f:
+            install_text = f.read()
+        self.assertIn("/inheritance:r", install_text)
+        self.assertIn("*S-1-5-18", install_text)
+        self.assertIn("*S-1-5-32-544", install_text)
+        self.assertIn("NT SERVICE\\", install_text)
+        self.assertIn("windowsapps", install_text.lower())
+        self.assertIn("LOCALAPPDATA", install_text)
+        self.assertIn("binPath=", install_text)
+        self.assertIn("-I -B", install_text)
+        self.assertIn("Get-FileHash", install_text)
+        self.assertIn("SHA256", install_text)
+        self.assertIn("-PreflightOnly", install_text)
+        self.assertIn("doctor.py", install_text)
+        self.assertIn("--all", install_text)
+        self.assertIn("win_service.py", install_text)
+        self.assertIn("policies.json", install_text)
+        self.assertIn("canary.key", install_text)
+
+        with open(os.path.join(WINDOWS_SCRIPTS_DIR, "set-key.ps1"), "r", encoding="utf-8") as f:
+            set_key_text = f.read()
+        self.assertIn("--key-file", set_key_text)
+        self.assertIn("-AsSecureString", set_key_text)
+        self.assertIn("ZeroFreeBSTR", set_key_text)
+        self.assertIn("/inheritance:r", set_key_text)
+        self.assertIn("*S-1-5-18", set_key_text)
+        self.assertIn("*S-1-5-32-544", set_key_text)
+        self.assertIn("$MinKeyLen = 12", set_key_text)
+
+        with open(os.path.join(WINDOWS_SCRIPTS_DIR, "uninstall.ps1"), "r", encoding="utf-8") as f:
+            uninstall_text = f.read()
+        self.assertIn("sc.exe delete", uninstall_text)
+        self.assertIn("RemoveData", uninstall_text)
 
 
 if __name__ == "__main__":

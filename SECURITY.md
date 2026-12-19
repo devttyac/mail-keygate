@@ -34,7 +34,16 @@
 - **L6 — Daemon and upstream availability dependency:** Mail transport depends on the local daemon (`127.0.0.1:4196`) and upstream TLS ports `993`/`465`. Clients must fail closed rather than falling back to plaintext local credential files.
 - **L7 — Externally leaked credentials:** Host `policies.json` cannot constrain remote logins made using a credential leaked outside the host. `0640 root:_mailgate` prevents local user-UID reads.
 - **L8 — Legacy plaintext key retirement:** During migration from user-readable credential files, plaintext files remain exposed until deleted. Operators must retire legacy plaintext `.key` files immediately after verifying `mail-keygate` operation.
-- **L9 — Interactive `sudo` terminal posture and platform scope:** `install.sh` and `set-key.sh` run `sudo` interactively under `env -i /bin/bash --noprofile --norc`, printing parent process chains and shell RC timestamps, reading secrets silently (`read -rs`), and running `sudo -k` on exit. Supports macOS (`launchd` + `dscl`) and Linux (`systemd` + `useradd`); Windows is not supported.
+- **L9 — Interactive elevation posture and platform scope:** On POSIX, `install.sh` and `set-key.sh` run `sudo` interactively under `env -i /bin/bash --noprofile --norc`, printing parent process chains and shell RC timestamps, reading secrets silently (`read -rs`), and running `sudo -k` on exit. On Windows, `scripts/windows/*.ps1` enforce `#Requires -RunAsAdministrator`, reject `%LOCALAPPDATA%` / `WindowsApps` Python interpreters, read secrets via `Read-Host -AsSecureString` with `Marshal::ZeroFreeBSTR`, and apply locale-independent `icacls /inheritance:r` SID grants. Supports macOS (`launchd` + `dscl`), Linux (`systemd` + `useradd`), and Windows (`NT SERVICE\mail-keygate` + NTFS ACLs).
+
+---
+
+## Windows Isolation & Accepted Limits (`W1`–`W2`)
+
+On Windows, `mail-keygate` runs as a native Windows Service under the virtual service account `NT SERVICE\mail-keygate` via a pure-stdlib `ctypes` Service Control Manager shim (`src/win_service.py`). Runtime binaries in `C:\Program Files\mail-keygate\` are read-only to non-administrators and the service account. `%ProgramData%\mail-keygate\`, `policies.json`, and `keys\` are locked with `icacls /inheritance:r` granting access exclusively to `SYSTEM` (`*S-1-5-18`), `Administrators` (`*S-1-5-32-544`), and read-only access to `NT SERVICE\mail-keygate`. `src/redact.py` refuses NTFS reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`) alongside symlinks, and `src/doctor.py --python-chain` verifies the registered service `binPath`, owner SID (`Administrators`/`SYSTEM`/`TrustedInstaller`), reparse-point chain, and DACL `ACCESS_ALLOWED_ACE` entries via `GetNamedSecurityInfoW` + `GetAce` (freeing buffers via `LocalFree`).
+
+- **W1 — DPAPI encryption deferred:** Stored credentials on Windows are protected by locked NTFS ACLs (`icacls /inheritance:r`) rather than DPAPI encryption. An administrator with offline disk access to an unencrypted volume can read key bytes. Enable BitLocker on production hosts; DPAPI (`CryptProtectData` scoped to the service account) is deferred as optional future hardening.
+- **W2 — Verification scope (CI vs live Windows host):** Native Windows behavior is verified via GitHub Actions `windows-latest` CI (compilation, `PSScriptAnalyzer`, `win_service.py --check-types`, `unittest`, and `pytest`). Live physical Windows workstation smoke-testing (antivirus, AppLocker, Group Policy interactions) remains pending.
 
 ---
 

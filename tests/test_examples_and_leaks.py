@@ -21,7 +21,14 @@ class TestExamplesAndLeaks(unittest.TestCase):
 
         for path in (ro_path, tx_path):
             res = subprocess.run(
-                ["/usr/bin/python3", "-I", "-B", os.path.join(SRC_DIR, "config.py"), "--validate", path],
+                [
+                    sys.executable if sys.platform == "win32" else "/usr/bin/python3",
+                    "-I",
+                    "-B",
+                    os.path.join(SRC_DIR, "config.py"),
+                    "--validate",
+                    path,
+                ],
                 capture_output=True,
                 text=True,
             )
@@ -49,7 +56,13 @@ class TestExamplesAndLeaks(unittest.TestCase):
     def test_client_example_compiles_with_system_python(self) -> None:
         ex_py = os.path.join(EXAMPLES_DIR, "client_example.py")
         res = subprocess.run(
-            ["/usr/bin/python3", "-I", "-m", "py_compile", ex_py],
+            [
+                sys.executable if sys.platform == "win32" else "/usr/bin/python3",
+                "-I",
+                "-m",
+                "py_compile",
+                ex_py,
+            ],
             capture_output=True,
             text=True,
         )
@@ -70,6 +83,12 @@ class TestExamplesAndLeaks(unittest.TestCase):
         ]
         user_path_re = re.compile(r"/Users/[a-zA-Z0-9._-]+/")
         home_path_re = re.compile(r"/home/[a-zA-Z0-9._-]+/")
+        win_users_key = "C:" + r"\\+" + "Users" + r"\\+"
+        win_users_fwd = "C:" + "/Users/"
+        win_path_re = re.compile(
+            rf"(?:{win_users_key}[a-zA-Z0-9._-]+\\+|{win_users_fwd}[a-zA-Z0-9._-]+/)",
+            re.IGNORECASE,
+        )
         email_re = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
         allowed_email_domains = {"example.com", "example.net", "example.org"}
         skip_dirs = {".git", "__pycache__", ".pytest_cache", ".venv"}
@@ -91,6 +110,8 @@ class TestExamplesAndLeaks(unittest.TestCase):
                     hits.append(f"{rel}: /Users/<name>/")
                 if home_path_re.search(content):
                     hits.append(f"{rel}: /home/<name>/")
+                if win_path_re.search(content):
+                    hits.append(f"{rel}: Windows user profile path")
                 is_yml = rel.endswith((".yml", ".yaml"))
                 for lineno, line in enumerate(content.splitlines(), start=1):
                     if "actions/" in line or (is_yml and "uses:" in line):

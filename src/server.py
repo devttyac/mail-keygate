@@ -415,22 +415,39 @@ class MailKeygateServer(http.server.ThreadingHTTPServer):
             self._concurrency_sem.release()
 
 
+def build_server(
+    config_path: str | None = None,
+    key_dir: str | None = None,
+) -> MailKeygateServer:
+    """Load and validate config and construct a bound MailKeygateServer."""
+    resolved_config = (
+        config_path
+        if config_path is not None
+        else (os.environ.get("MAIL_KEYGATE_CONFIG") or cfg_mod.DEFAULT_CONFIG_PATH)
+    )
+    resolved_key_dir = (
+        key_dir
+        if key_dir is not None
+        else (os.environ.get("MAIL_KEYGATE_KEY_DIR") or cfg_mod.DEFAULT_KEY_DIR)
+    )
+    cfg = cfg_mod.load_config(resolved_config)
+    port = cfg["port"]
+    return MailKeygateServer(
+        (BIND_HOST, port),
+        MailKeygateHandler,
+        cfg=cfg,
+        key_dir=resolved_key_dir,
+    )
+
+
 def main() -> int:
-    config_path = os.environ.get("MAIL_KEYGATE_CONFIG") or cfg_mod.DEFAULT_CONFIG_PATH
-    key_dir = os.environ.get("MAIL_KEYGATE_KEY_DIR") or cfg_mod.DEFAULT_KEY_DIR
     try:
-        cfg = cfg_mod.load_config(config_path)
+        server = build_server()
     except cfg_mod.ConfigError as exc:
         log_info(f"FATAL config error: {exc}")
         return 1
 
-    port = cfg["port"]
-    server = MailKeygateServer(
-        (BIND_HOST, port),
-        MailKeygateHandler,
-        cfg=cfg,
-        key_dir=key_dir,
-    )
+    port = server.server_port
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -440,7 +457,7 @@ def main() -> int:
 
     log_info(
         f"listening on http://{BIND_HOST}:{port} "
-        f"(accounts={len(cfg['accounts'])} profiles={len(cfg['profiles'])})"
+        f"(accounts={len(server.accounts)} profiles={len(server.profiles)})"
     )
     try:
         server.serve_forever()

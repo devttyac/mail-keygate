@@ -2,6 +2,14 @@
 
 All notable changes to `mail-keygate` are documented in this file.
 
+## [1.1.0] - 2026-12-19
+
+### Added
+- **Pure-stdlib Windows Service Control Manager shim (`src/win_service.py`, `tests/test_win_service.py`):** Native Windows Service host (`SERVICE_NAME = "mail-keygate"`) using `ctypes` only (zero third-party dependencies, no `pywin32`, no `NSSM`), guarded behind `sys.platform == "win32"`, with `--check-types` self-check seam and clean worker-thread lifecycle (`SERVICE_START_PENDING` -> `SERVICE_RUNNING` -> `SERVICE_STOP_PENDING` -> `SERVICE_STOPPED`).
+- **Cross-platform Windows branches (`src/server.py`, `src/config.py`, `src/redact.py`, `src/doctor.py`):** Extracted `build_server()` factory shared by CLI and SCM; `%ProgramData%\mail-keygate\{policies.json,keys}` defaults on `win32`; NTFS reparse-point refusal (`FILE_ATTRIBUTE_REPARSE_POINT`) in `load_key_file()`; 5-step Windows `doctor.py --python-chain` (`sc.exe qc` `binPath` resolution, `%LOCALAPPDATA%`/`WindowsApps` refusal, reparse-point chain check, `GetNamedSecurityInfoW` owner SID check, and `GetAce` DACL write-denial check with `LocalFree`).
+- **Hardened PowerShell lifecycle scripts (`scripts/windows/install.ps1`, `set-key.ps1`, `uninstall.ps1`):** Elevated installers/uninstaller enforcing Store-stub rejection, SHA-256 fingerprint printing, locale-independent `icacls /inheritance:r` SID ACLs, quoted `-I -B` `sc.exe create` `binPath=`, restart policy, `SecureString` + `Marshal::ZeroFreeBSTR` credential clearing, and `doctor.py --all`.
+- **Triple-OS CI & leak scan updates (`.github/workflows/ci.yml`, `tests/test_examples_and_leaks.py`):** Added `verify-windows` (`windows-latest`) with `PSScriptAnalyzer`, `win_service.py --check-types`, `unittest`, `pytest`, and Windows user-profile path leak checks. Bumped `actions/checkout` pin to `3d3c42e5aac5ba805825da76410c181273ba90b1` (`v7.0.1`, Node 24 compatible). Updated `SECURITY.md` with Windows isolation and accepted limits `W1`–`W2`.
+
 ## [1.0.0] - Unreleased
 
 ### Planned

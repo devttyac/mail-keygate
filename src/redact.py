@@ -102,7 +102,9 @@ def load_key_file(key_dir: str, key_id: str, is_canary: bool = False) -> str:
     except OSError as exc:
         raise KeyMissingError("key file unavailable") from exc
 
-    if stat.S_ISLNK(lstat_res.st_mode) or not stat.S_ISREG(lstat_res.st_mode):
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    is_reparse = bool(getattr(lstat_res, "st_file_attributes", 0) & reparse_flag)
+    if is_reparse or stat.S_ISLNK(lstat_res.st_mode) or not stat.S_ISREG(lstat_res.st_mode):
         raise KeyMissingError("key file must be a regular non-symlink file")
 
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)

@@ -157,6 +157,28 @@ class TestRedactAndKeyLoader(unittest.TestCase):
             with self.assertRaises(redact.KeyMissingError):
                 redact.load_key_file(td, "big")
 
+            reparse_path = os.path.join(td, "reparse.key")
+            with open(reparse_path, "w", encoding="utf-8") as f:
+                f.write("valid-secret-key-1234\n")
+            real_lstat = os.lstat
+
+            def _fake_lstat(p):
+                st = real_lstat(p)
+                if p == reparse_path:
+                    return type(
+                        "_FakeStat",
+                        (),
+                        {
+                            "st_mode": st.st_mode,
+                            "st_file_attributes": 0x400,
+                        },
+                    )()
+                return st
+
+            with mock.patch("os.lstat", side_effect=_fake_lstat):
+                with self.assertRaises(redact.KeyMissingError):
+                    redact.load_key_file(td, "reparse")
+
     def test_redact_secret_variants(self) -> None:
         secret = "s3cr3t+pass/word=123"
         b64 = base64.b64encode(secret.encode("utf-8")).decode("ascii")

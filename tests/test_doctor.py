@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import socket
@@ -19,6 +20,8 @@ if SRC_DIR not in sys.path:
 
 import doctor as doctor_mod  # noqa: E402
 
+PYTHON_BIN = sys.executable if sys.platform == "win32" else "/usr/bin/python3"
+
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -31,7 +34,7 @@ def _run_doctor(args: list[str], extra_env: dict[str, str] | None = None) -> sub
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        ["/usr/bin/python3", "-I", "-B", os.path.join(SRC_DIR, "doctor.py")] + args,
+        [PYTHON_BIN, "-I", "-B", os.path.join(SRC_DIR, "doctor.py")] + args,
         env=env,
         capture_output=True,
         text=True,
@@ -73,7 +76,7 @@ class TestDoctorCLI(unittest.TestCase):
         env["MAIL_KEYGATE_CONFIG"] = self.cfg_path
         env["MAIL_KEYGATE_KEY_DIR"] = self.key_dir
         self.proc = subprocess.Popen(
-            ["/usr/bin/python3", "-I", "-B", os.path.join(SRC_DIR, "server.py")],
+            [PYTHON_BIN, "-I", "-B", os.path.join(SRC_DIR, "server.py")],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -150,7 +153,7 @@ class TestDoctorCLI(unittest.TestCase):
         self.assertEqual(r_all_fail.returncode, 1)
         self.assertIn("RESULT: FAIL", r_all_fail.stdout)
 
-        if os.geteuid() != 0:
+        if sys.platform != "win32" and os.geteuid() != 0:
             locked = os.path.join(self.tmpdir.name, "locked.key")
             with open(locked, "w", encoding="utf-8") as f:
                 f.write("locked-secret")
@@ -171,8 +174,16 @@ class TestDoctorCLI(unittest.TestCase):
     def test_python_chain_pass_and_tamper_detection(self) -> None:
         r_ok = _run_doctor(["--python-chain", "--port", str(self.port)])
         self.assertEqual(r_ok.returncode, 0, r_ok.stdout)
-        expected_label = "PASS: root:wheel" if sys.platform == "darwin" else "PASS: root:root"
+        if sys.platform == "win32":
+            expected_label = "PASS: Administrators/SYSTEM"
+        elif sys.platform == "darwin":
+            expected_label = "PASS: root:wheel"
+        else:
+            expected_label = "PASS: root:root"
         self.assertIn(expected_label, r_ok.stdout)
+
+        if sys.platform == "win32":
+            return
 
         # Tampered non-root ownership
         fake_nonroot = types.SimpleNamespace(st_uid=501, st_gid=20, st_mode=stat.S_IFREG | 0o755)
@@ -189,6 +200,144 @@ class TestDoctorCLI(unittest.TestCase):
         fake_link = types.SimpleNamespace(st_uid=0, st_gid=0, st_mode=stat.S_IFLNK | 0o777)
         with mock.patch("os.lstat", return_value=fake_link), mock.patch("os.readlink", return_value="/usr/bin/python3"):
             self.assertFalse(doctor_mod.check_python_root_chain("/usr/bin/python3"))
+
+    def test_windows_python_chain_mocked_sid_dacl_reparse_and_localfree(self) -> None:
+        # 1. Service binPath parser
+        sc_out = (
+            "[SC] QueryServiceConfig SUCCESS\n"
+            '        BINARY_PATH_NAME   : "C:\\Program Files\\Python312\\python.exe" -I -B '
+            '"C:\\Program Files\\mail-keygate\\win_service.py"\n'
+        )
+        self.assertEqual(
+            doctor_mod._parse_service_binpath_exe(sc_out),
+            r"C:\Program Files\Python312\python.exe",
+        )
+        self.assertIsNone(doctor_mod._parse_service_binpath_exe("no match"))
+
+        # 2. %LOCALAPPDATA% and WindowsApps rejection (case-insensitive)
+        fake_lad = os.path.join("C:" + os.sep, "LocalApp", "Programs")
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": fake_lad}):
+            self.assertTrue(
+                doctor_mod._is_rejected_windows_python_path(
+                    os.path.join(fake_lad, "Python", "python.exe").lower()
+                )
+            )
+            self.assertTrue(
+                doctor_mod._is_rejected_windows_python_path(
+                    r"C:\Program Files\WindowsApps\PythonSoftwareFoundation\python.exe"
+                )
+            )
+            self.assertFalse(
+                doctor_mod._is_rejected_windows_python_path(
+                    r"C:\Program Files\Python312\python.exe"
+                )
+            )
+
+        # Helper to build fake ACL + ACE + SID buffers and verify LocalFree accounting
+        def _run_security_mock(owner_sid: str, aces: list[tuple[int, int, int, str]], *, reparse_at: str | None = None):
+            allocated_sd_bufs = []
+            freed_ptrs: list[int] = []
+            sid_map: dict[int, str] = {}
+            str_bufs = []
+            ace_bufs = []
+
+            owner_buf = ctypes.create_string_buffer(8)
+            owner_addr = ctypes.addressof(owner_buf)
+            sid_map[owner_addr] = owner_sid
+
+            acl_obj = doctor_mod._ACL(AclRevision=2, Sbz1=0, AclSize=64, AceCount=len(aces), Sbz2=0)
+            acl_addr = ctypes.addressof(acl_obj)
+
+            for ace_type, ace_flags, mask, sid_str in aces:
+                ace = doctor_mod._ACCESS_ALLOWED_ACE(
+                    Header=doctor_mod._ACE_HEADER(AceType=ace_type, AceFlags=ace_flags, AceSize=12),
+                    Mask=mask,
+                    SidStart=0,
+                )
+                ace_addr = ctypes.addressof(ace)
+                sid_addr = ace_addr + doctor_mod._ACCESS_ALLOWED_ACE.SidStart.offset
+                sid_map[sid_addr] = sid_str
+                ace_bufs.append(ace)
+
+            class _FakeAdvapi:
+                def GetNamedSecurityInfoW(
+                    self, _path, _obj_type, _sec_info, ppsid_owner, _ppsid_group, ppdacl, _ppsacl, ppsd
+                ):
+                    sd_buf = ctypes.create_string_buffer(16)
+                    allocated_sd_bufs.append(sd_buf)
+                    if ppsid_owner is not None:
+                        ctypes.cast(ppsid_owner, ctypes.POINTER(ctypes.c_void_p)).contents.value = owner_addr
+                    ctypes.cast(ppdacl, ctypes.POINTER(ctypes.c_void_p)).contents.value = acl_addr
+                    ctypes.cast(ppsd, ctypes.POINTER(ctypes.c_void_p)).contents.value = ctypes.addressof(sd_buf)
+                    return 0
+
+                def GetAce(self, _dacl, idx, ppace):
+                    ctypes.cast(ppace, ctypes.POINTER(ctypes.c_void_p)).contents.value = ctypes.addressof(ace_bufs[idx])
+                    return 1
+
+                def ConvertSidToStringSidW(self, sid_ptr, ppstr):
+                    addr = sid_ptr.value if hasattr(sid_ptr, "value") else int(sid_ptr)
+                    text = sid_map[addr]
+                    buf = ctypes.create_unicode_buffer(text)
+                    str_bufs.append(buf)
+                    ctypes.cast(ppstr, ctypes.POINTER(ctypes.c_void_p)).contents.value = ctypes.addressof(buf)
+                    return 1
+
+            class _FakeKernel:
+                def LocalFree(self, ptr):
+                    val = ptr.value if hasattr(ptr, "value") else int(ptr)
+                    freed_ptrs.append(val)
+                    return 0
+
+            def _fake_lstat(p):
+                attrs = 0x400 if (reparse_at and p == reparse_at) else 0
+                return types.SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_file_attributes=attrs)
+
+            target_path = os.path.join(self.tmpdir.name, "ProgramFiles", "Python312", "python.exe")
+            with mock.patch("os.lstat", side_effect=_fake_lstat), mock.patch.dict(
+                os.environ, {"LOCALAPPDATA": os.path.join(self.tmpdir.name, "NoMatch")}
+            ):
+                ok = doctor_mod._check_windows_python_root_chain(
+                    target_path,
+                    advapi32=_FakeAdvapi(),
+                    kernel32=_FakeKernel(),
+                    resolve_service=False,
+                )
+            expected_sd_ptrs = [ctypes.addressof(b) for b in allocated_sd_bufs]
+            expected_str_ptrs = [ctypes.addressof(b) for b in str_bufs]
+            for ptr in expected_sd_ptrs + expected_str_ptrs:
+                self.assertIn(ptr, freed_ptrs)
+            return ok, freed_ptrs
+
+        # PASS: trusted owner + ACCESS_DENIED_ACE for Users (ignored) + read-only ACCESS_ALLOWED_ACE
+        ok_pass, freed_pass = _run_security_mock(
+            "S-1-5-32-544",
+            [
+                (0x01, 0, doctor_mod._WRITE_ACCESS_MASK, "S-1-5-32-545"),  # ACCESS_DENIED_ACE ignored
+                (0x00, 0, 0x001200A9, "S-1-5-32-545"),                     # Read+Execute only
+                (0x00, 0, doctor_mod._WRITE_ACCESS_MASK, "S-1-5-18"),      # SYSTEM write allowed
+            ],
+        )
+        self.assertTrue(ok_pass)
+        self.assertTrue(freed_pass)
+
+        # FAIL: ACCESS_ALLOWED_ACE granting write mask to Users / Authenticated Users / Everyone
+        for bad_sid in ("S-1-5-32-545", "S-1-5-11", "S-1-1-0"):
+            with self.subTest(bad_sid=bad_sid):
+                ok_bad, _ = _run_security_mock(
+                    "S-1-5-18",
+                    [(0x00, 0, 0x00000002, bad_sid)],  # FILE_WRITE_DATA
+                )
+                self.assertFalse(ok_bad)
+
+        # FAIL: untrusted owner SID
+        ok_owner, _ = _run_security_mock("S-1-5-32-545", [])
+        self.assertFalse(ok_owner)
+
+        # FAIL: reparse point on target file
+        target_path = os.path.join(self.tmpdir.name, "ProgramFiles", "Python312", "python.exe")
+        ok_rep, _ = _run_security_mock("S-1-5-32-544", [], reparse_at=target_path)
+        self.assertFalse(ok_rep)
 
     def test_foreign_route_unreachable_exits_2(self) -> None:
         closed_port = _free_port()

@@ -7,7 +7,7 @@ Isolate IMAP and SMTP credentials under a dedicated OS system account so local A
 [Quick Start](#quick-start) · [Architecture](#architecture) · [Policy Schema & SDK](#policy-schema-and-sdk) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 > [!IMPORTANT]
-> **Trust Boundary:** `mail-keygate` executes under the unprivileged `_mailgate` OS account and binds solely to `127.0.0.1:4196`. Credential files reside in `/etc/mail-keygate/keys/*.key` (`0640 root:_mailgate`), returning `EACCES` to interactive user sessions and local agents.
+> **Trust Boundary:** `mail-keygate` executes under an unprivileged OS account (`_mailgate` on macOS/Linux; `NT SERVICE\mail-keygate` on Windows) and binds solely to `127.0.0.1:4196`. Credential files reside behind OS DAC/NTFS permissions (`/etc/mail-keygate/keys/*.key` `0640 root:_mailgate` or `%ProgramData%\mail-keygate\keys\*.key` locked via `icacls /inheritance:r`), denying reads to interactive user sessions and local agents.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
@@ -45,7 +45,24 @@ Install the service, store a mail credential, and verify OS isolation in three s
 
 Run `/usr/bin/python3 -I -B examples/client_example.py` for an end-to-end SDK check, or remove the daemon, keys, and `_mailgate` account with `/usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/mail-keygate/uninstall.sh`.
 
-Expected `doctor.py --all` output (`root:wheel` on macOS; `root:root` on Linux):
+#### Windows (Administrator PowerShell — CI-verified on `windows-latest`; live physical-host smoke test pending)
+
+Users on WSL2 with `systemd` enabled can run `./scripts/linux/install.sh`. For native Windows Service isolation (`NT SERVICE\mail-keygate` + NTFS ACLs under `%ProgramData%\mail-keygate\`, DPAPI encryption deferred):
+
+```powershell
+# 1. Install the Windows Service (pass -Config <path> to customize; -PreflightOnly to dry-run checks)
+.\scripts\windows\install.ps1
+
+# 2. Store a credential interactively via hidden prompt (SecureString, zeroed in memory)
+& "$env:ProgramFiles\mail-keygate\set-key.ps1" -KeyId mail-readonly
+
+# 3. Verify OS isolation and interpreter ACL chain integrity
+python -I -B "$env:ProgramFiles\mail-keygate\doctor.py" --all
+```
+
+Remove the Windows Service and runtime files with `& "$env:ProgramFiles\mail-keygate\uninstall.ps1"` (pass `-RemoveData` to also delete `%ProgramData%\mail-keygate\`).
+
+Expected `doctor.py --all` output (`root:wheel` on macOS; `root:root` on Linux; `Administrators/SYSTEM` on Windows):
 
 ```text
 == mail-keygate doctor (--all)
@@ -137,11 +154,11 @@ Typed exceptions: `MailKeygateError` (base), `BadRequestError` (`400`/`413`), `P
 
 ### CLI Flags, Environment Variables, Caps &amp; Service Hardening
 
-- **CLI tools:** `install.sh` (`--config <path>`, `--preflight-only`), `set-key.sh <key-or-account-id>`, `doctor.py` (`--all` \| `--intruder` \| `--foreign-route` \| `--trusted-health` \| `--python-chain`, plus `--port`, `--config`, `--canary-path`), and `src/config.py` (`--validate`, `--port`, `--list-keys`, `--list-profiles`, `--accounts-for-key`, `--key-file`).
-- **Environment variables:** `MAIL_KEYGATE_CONFIG` (overrides `/etc/mail-keygate/policies.json`), `MAIL_KEYGATE_KEY_DIR` (overrides `/etc/mail-keygate/keys`), and `MAIL_KEYGATE_PORT` (port precedence: `--port` &gt; `MAIL_KEYGATE_PORT` &gt; `policies.json` &gt; `4196`).
+- **CLI tools:** `install.sh` (`--config <path>`, `--preflight-only`), `set-key.sh <key-or-account-id>`, `scripts/windows/install.ps1` (`-Config <path>`, `-PreflightOnly`), `scripts/windows/set-key.ps1` (`-KeyId <id>`), `scripts/windows/uninstall.ps1` (`-RemoveData`), `src/win_service.py` (`--check-types`), `doctor.py` (`--all` \| `--intruder` \| `--foreign-route` \| `--trusted-health` \| `--python-chain`, plus `--port`, `--config`, `--canary-path`), and `src/config.py` (`--validate`, `--port`, `--list-keys`, `--list-profiles`, `--accounts-for-key`, `--key-file`).
+- **Environment variables:** `MAIL_KEYGATE_CONFIG` (overrides `/etc/mail-keygate/policies.json` or `%ProgramData%\mail-keygate\policies.json`), `MAIL_KEYGATE_KEY_DIR` (overrides `/etc/mail-keygate/keys` or `%ProgramData%\mail-keygate\keys`), and `MAIL_KEYGATE_PORT` (port precedence: `--port` &gt; `MAIL_KEYGATE_PORT` &gt; `policies.json` &gt; `4196`).
 - **Operational caps:** `BoundedSemaphore(16)` concurrency limit (`503`), `10 MB` request body cap (`413`), `20 MB` response body cap (`502`), `18 MiB` cumulative IMAP fetch cap (`502`), `2 MiB` raw RFC822 cap, and `30s` client read timeout.
-- **macOS (`launchd`) &amp; Linux (`systemd`) hardening:** macOS `com.devttyac.mail-keygate` runs `/usr/bin/python3 -I -B` as `_mailgate:_mailgate` with `RunAtLoad`, `KeepAlive`, `root:wheel` Python chain checks, and `sudo -k`. Linux `mail-keygate.service` sets `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `UMask=0077`, and `ReadOnlyPaths=/etc/mail-keygate /usr/local/libexec/mail-keygate`.
-- **Accepted limits (`L1`–`L9`):** Protects against raw key reads, not authorized loopback profile use (`L1`), `root` compromise (`L2`), or untrusted email prompt content (`L4`). Review all nine limits in [SECURITY.md](SECURITY.md).
+- **macOS (`launchd`), Linux (`systemd`) &amp; Windows (`SCM`) hardening:** macOS `com.devttyac.mail-keygate` runs `/usr/bin/python3 -I -B` as `_mailgate:_mailgate` with `RunAtLoad`, `KeepAlive`, `root:wheel` Python chain checks, and `sudo -k`. Linux `mail-keygate.service` sets `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `UMask=0077`, and `ReadOnlyPaths=/etc/mail-keygate /usr/local/libexec/mail-keygate`. Windows registers `mail-keygate` via pure-stdlib `ctypes` (`src/win_service.py`) under `NT SERVICE\mail-keygate` with quoted `-I -B` `binPath=`, locale-independent SID `icacls /inheritance:r` ACLs across `%ProgramData%\mail-keygate\`, `policies.json`, and `keys\`, reparse-point refusal, and `GetNamedSecurityInfoW` + `GetAce` interpreter checks.
+- **Accepted limits (`L1`–`L9`, `W1`–`W2`):** Protects against raw key reads, not authorized loopback profile use (`L1`), `root`/`SYSTEM` compromise (`L2`), or untrusted email prompt content (`L4`). Windows DPAPI encryption at rest is deferred (`W1`), and Windows lifecycle scripts are verified on `windows-latest` CI pending live physical-host smoke testing (`W2`). Review all limits in [SECURITY.md](SECURITY.md).
 
 </details>
 

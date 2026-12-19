@@ -15,8 +15,13 @@ import sys
 from typing import Any
 
 DEFAULT_PORT = 4196
-DEFAULT_CONFIG_PATH = "/etc/mail-keygate/policies.json"
-DEFAULT_KEY_DIR = "/etc/mail-keygate/keys"
+if sys.platform == "win32":
+    _PROGRAM_DATA = os.environ.get("ProgramData") or r"C:\ProgramData"
+    DEFAULT_CONFIG_PATH = os.path.join(_PROGRAM_DATA, "mail-keygate", "policies.json")
+    DEFAULT_KEY_DIR = os.path.join(_PROGRAM_DATA, "mail-keygate", "keys")
+else:
+    DEFAULT_CONFIG_PATH = "/etc/mail-keygate/policies.json"
+    DEFAULT_KEY_DIR = "/etc/mail-keygate/keys"
 CANARY_KEY_FILE = "canary.key"
 MAX_CONFIG_BYTES = 1024 * 1024  # 1 MB
 
