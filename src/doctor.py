@@ -50,12 +50,14 @@ _UNTRUSTED_WRITE_SIDS = frozenset({
     "S-1-5-32-545",  # Users
     "S-1-5-11",      # Authenticated Users
     "S-1-1-0",       # Everyone
+    "S-1-5-4",       # INTERACTIVE
 })
 _WRITE_ACCESS_MASK = (
     0x40000000  # GENERIC_WRITE
     | 0x10000000  # GENERIC_ALL
     | 0x00000002  # FILE_WRITE_DATA
     | 0x00000004  # FILE_APPEND_DATA
+    | 0x00000040  # FILE_DELETE_CHILD
     | 0x00010000  # DELETE
     | 0x00040000  # WRITE_DAC
     | 0x00080000  # WRITE_OWNER
@@ -176,8 +178,8 @@ def _parse_service_binpath_exe(sc_output: str) -> str | None:
     return raw.split()[0].strip() or None
 
 
-def _resolve_windows_python_bin(fallback: str) -> str:
-    """Resolve target interpreter from registered service binPath, falling back to fallback."""
+def _resolve_windows_python_bin() -> str | None:
+    """Resolve target interpreter from registered service binPath; return None on failure."""
     try:
         res = subprocess.run(
             ["sc.exe", "qc", SERVICE_NAME],
@@ -186,12 +188,10 @@ def _resolve_windows_python_bin(fallback: str) -> str:
             timeout=TIMEOUT,
         )
         if res.returncode == 0:
-            parsed = _parse_service_binpath_exe(res.stdout)
-            if parsed:
-                return parsed
+            return _parse_service_binpath_exe(res.stdout)
     except (OSError, subprocess.SubprocessError):
         pass
-    return fallback
+    return None
 
 
 def _is_rejected_windows_python_path(path: str) -> bool:
@@ -351,14 +351,15 @@ def _inspect_windows_path_security(
 
 
 def _check_windows_python_root_chain(
-    python_bin: str,
+    python_bin: str | None = None,
     *,
     advapi32: Any = None,
     kernel32: Any = None,
-    resolve_service: bool = True,
+    resolve_service: bool | None = None,
 ) -> bool:
-    """5-step Windows interpreter chain verification."""
-    target = _resolve_windows_python_bin(python_bin) if resolve_service else python_bin
+    """5-step Windows interpreter chain verification (fail-closed on missing service binPath)."""
+    should_resolve = (python_bin is None) if resolve_service is None else resolve_service
+    target = _resolve_windows_python_bin() if should_resolve else python_bin
     if not target or _is_rejected_windows_python_path(target):
         return False
 
@@ -378,16 +379,16 @@ def _check_windows_python_root_chain(
         if idx > 0 and tail in ("\\", "/", ""):
             # Standard Windows NTFS grants Users CreateFolders on the volume root itself.
             continue
-        if not _inspect_windows_path_security(comp, advapi32, kernel32, check_owner=(idx == 0)):
+        if not _inspect_windows_path_security(comp, advapi32, kernel32, check_owner=True):
             return False
     return True
 
 
-def check_python_root_chain(python_bin: str = DEFAULT_PYTHON_BIN) -> bool:
+def check_python_root_chain(python_bin: str | None = None) -> bool:
     """Verify interpreter ownership, reparse/symlink chain, and write permissions."""
     if sys.platform == "win32":
         return _check_windows_python_root_chain(python_bin)
-    cur = python_bin
+    cur = DEFAULT_PYTHON_BIN if python_bin is None else python_bin
     seen: set[str] = set()
     while True:
         if cur in seen:
@@ -407,7 +408,7 @@ def check_python_root_chain(python_bin: str = DEFAULT_PYTHON_BIN) -> bool:
         cur = target if os.path.isabs(target) else os.path.normpath(os.path.join(os.path.dirname(cur), target))
 
 
-def check_python_chain(python_bin: str = DEFAULT_PYTHON_BIN) -> int:
+def check_python_chain(python_bin: str | None = None) -> int:
     if sys.platform == "win32":
         root_label = "Administrators/SYSTEM"
     elif sys.platform == "darwin":

@@ -82,18 +82,28 @@ ALLOWED_ACTION_KEYS: dict[str, frozenset[str]] = {
 
 
 def log_request(method: str, path: str, profile: str, status: int, elapsed_ms: int) -> None:
+    if sys.stdout is None:
+        return
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     m_s = redact_mod.sanitize_log_field(method, 16)
     p_s = redact_mod.sanitize_log_field(path, 96)
     prof_s = redact_mod.sanitize_log_field(profile, 64)
-    sys.stdout.write(f"{ts} {m_s} {p_s} {prof_s} {status} {elapsed_ms}ms\n")
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(f"{ts} {m_s} {p_s} {prof_s} {status} {elapsed_ms}ms\n")
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
 
 
 def log_info(msg: str) -> None:
+    if sys.stdout is None:
+        return
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    sys.stdout.write(f"{ts} [mail-keygate] {redact_mod.sanitize_log_field(msg, 200)}\n")
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(f"{ts} [mail-keygate] {redact_mod.sanitize_log_field(msg, 200)}\n")
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
 
 
 class MailKeygateHandler(http.server.BaseHTTPRequestHandler):

@@ -3,10 +3,13 @@
 .SYNOPSIS
   Securely store or rotate a mail credential for mail-keygate on Windows.
 .DESCRIPTION
-  Resolves the target key filename from policies.json via config.py --key-file,
-  prompts with hidden input (SecureString), validates minimum length (12),
-  writes atomically inside the locked keys directory, locks ACLs with locale-independent
-  SIDs, clears the BSTR in finally, restarts the service, and verifies /health.
+  Resolves the Python interpreter from the registered mail-keygate Windows Service
+  binPath (never PATH), verifies its full path chain (reparse points, owner SIDs,
+  and untrusted write ACEs), resolves the target key filename from policies.json via
+  config.py --key-file, prompts with hidden input (SecureString), validates minimum
+  length (12), writes atomically inside the locked keys directory, locks ACLs with
+  locale-independent SIDs, clears the BSTR and SecureString in finally, restarts
+  the service, and verifies /health.
 #>
 [CmdletBinding()]
 param(
@@ -26,12 +29,151 @@ $KeysDir = Join-Path $DataDir 'keys'
 $ConfigPath = Join-Path $DataDir 'policies.json'
 $MinKeyLen = 12
 
-function Get-PythonExecutable {
-    $cmd = Get-Command -Name 'python.exe' -CommandType Application -ErrorAction Stop | Select-Object -First 1
-    if (-not $cmd -or -not $cmd.Source) {
-        throw 'STOP: python.exe was not found on PATH.'
+$TrustedOwnerSids = @(
+    'S-1-5-32-544', # Administrators
+    'S-1-5-18',     # SYSTEM
+    'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # TrustedInstaller
+)
+
+$UntrustedWriteSids = @(
+    'S-1-5-32-545', # Users
+    'S-1-5-11',     # Authenticated Users
+    'S-1-1-0',      # Everyone
+    'S-1-5-4'       # INTERACTIVE
+)
+
+# GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER
+$WriteAccessMask = (
+    [int64]0x40000000 -bor
+    [int64]0x10000000 -bor
+    [int64]0x00000002 -bor
+    [int64]0x00000004 -bor
+    [int64]0x00000040 -bor
+    [int64]0x00010000 -bor
+    [int64]0x00040000 -bor
+    [int64]0x00080000
+)
+
+function Get-PathChain {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $chain = @()
+    $cur = [System.IO.Path]::GetFullPath($Path)
+    while (-not [string]::IsNullOrEmpty($cur)) {
+        $chain += $cur
+        $parent = [System.IO.Path]::GetDirectoryName($cur)
+        if ([string]::IsNullOrEmpty($parent) -or [string]::Equals($parent, $cur, [System.StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        $cur = $parent
     }
-    return [System.IO.Path]::GetFullPath($cmd.Source)
+    return $chain
+}
+
+function Assert-NoReparsePoint {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "STOP: Reparse point or symlink refused: $Path"
+    }
+}
+
+function Assert-TrustedOwnerSid {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($TrustedOwnerSids -notcontains $ownerSid) {
+        throw "STOP: Untrusted owner SID ($ownerSid) for $Path"
+    }
+}
+
+function Assert-NoUntrustedWriteAce {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+    foreach ($rule in $rules) {
+        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+            continue
+        }
+        if (($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) {
+            continue
+        }
+        $rightsVal = [int64]($rule.FileSystemRights.value__)
+        if (($rightsVal -band $WriteAccessMask) -eq 0) {
+            continue
+        }
+        $sid = try {
+            $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        }
+        catch {
+            $rule.IdentityReference.Value
+        }
+        if ($UntrustedWriteSids -contains $sid) {
+            throw "STOP: Untrusted write ACE for SID ($sid) on $Path"
+        }
+    }
+}
+
+function Resolve-ServicePythonExecutable {
+    $scOutput = & sc.exe qc $ServiceName 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "STOP: Failed to query service '$ServiceName' via sc.exe qc (exit $LASTEXITCODE)."
+    }
+    $text = ($scOutput -join "`n")
+    $match = [regex]::Match($text, 'BINARY_PATH_NAME\s*:\s*(.+)')
+    if (-not $match.Success) {
+        throw "STOP: Could not parse BINARY_PATH_NAME from sc.exe qc $ServiceName."
+    }
+    $raw = $match.Groups[1].Value.Trim()
+    if ([string]::IsNullOrEmpty($raw)) {
+        throw "STOP: Empty BINARY_PATH_NAME for service '$ServiceName'."
+    }
+    if ($raw.StartsWith('"')) {
+        $endQuote = $raw.IndexOf('"', 1)
+        if ($endQuote -le 1) {
+            throw "STOP: Malformed quoted BINARY_PATH_NAME for service '$ServiceName'."
+        }
+        $exe = $raw.Substring(1, $endQuote - 1).Trim()
+    }
+    else {
+        $exe = ($raw -split '\s+')[0].Trim()
+    }
+    if ([string]::IsNullOrEmpty($exe)) {
+        throw "STOP: Empty Python executable in BINARY_PATH_NAME for service '$ServiceName'."
+    }
+    return [System.IO.Path]::GetFullPath($exe)
+}
+
+function Assert-SafePythonInterpreter {
+    param([Parameter(Mandatory = $true)][string]$PythonExe)
+
+    $lower = $PythonExe.ToLowerInvariant()
+    if ($lower.Contains('windowsapps')) {
+        throw "STOP: Microsoft Store App Execution Alias refused: $PythonExe"
+    }
+
+    if ($env:LOCALAPPDATA) {
+        $ladNorm = [System.IO.Path]::GetFullPath($env:LOCALAPPDATA).TrimEnd('\', '/').ToLowerInvariant()
+        if ($lower -eq $ladNorm -or $lower.StartsWith("$ladNorm\")) {
+            throw "STOP: Per-user LOCALAPPDATA Python interpreter refused: $PythonExe"
+        }
+    }
+
+    $chain = Get-PathChain -Path $PythonExe
+    for ($idx = 0; $idx -lt $chain.Count; $idx++) {
+        $comp = $chain[$idx]
+        Assert-NoReparsePoint -Path $comp
+        $root = [System.IO.Path]::GetPathRoot($comp)
+        $isRoot = [string]::Equals($comp, $root, [System.StringComparison]::OrdinalIgnoreCase)
+        if ($idx -gt 0 -and $isRoot) {
+            continue
+        }
+        Assert-TrustedOwnerSid -Path $comp
+        Assert-NoUntrustedWriteAce -Path $comp
+    }
 }
 
 function Invoke-IcaclsChecked {
@@ -67,7 +209,9 @@ function Get-HealthJsonNoProxy {
     }
 }
 
-$PythonExe = Get-PythonExecutable
+$PythonExe = Resolve-ServicePythonExecutable
+Assert-SafePythonInterpreter -PythonExe $PythonExe
+
 $ConfigPy = Join-Path $InstallDir 'config.py'
 if (-not (Test-Path -LiteralPath $ConfigPy -PathType Leaf)) {
     throw "STOP: mail-keygate is not installed ($ConfigPy missing)."
@@ -75,6 +219,12 @@ if (-not (Test-Path -LiteralPath $ConfigPy -PathType Leaf)) {
 if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
     throw "STOP: Missing policies config: $ConfigPath"
 }
+if (-not (Test-Path -LiteralPath $KeysDir -PathType Container)) {
+    throw "STOP: Missing keys directory: $KeysDir"
+}
+
+Assert-NoReparsePoint -Path $KeysDir
+Assert-TrustedOwnerSid -Path $KeysDir
 
 $keyFileName = (& $PythonExe -I -B $ConfigPy --key-file $ConfigPath $KeyId)
 if ($LASTEXITCODE -ne 0 -or -not $keyFileName) {
@@ -96,12 +246,18 @@ $port = [int]($portRaw.Trim())
 
 $secureInput = Read-Host -Prompt "Paste mail credential for $KeyId (input hidden)" -AsSecureString
 $bstr = [System.IntPtr]::Zero
+$rawText = $null
 $plainValue = $null
 $tmpPath = Join-Path $KeysDir (".tmp.{0}" -f [System.Guid]::NewGuid().ToString('N'))
 $finalPath = Join-Path $KeysDir $keyFileName
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 try {
+    if (Test-Path -LiteralPath $finalPath) {
+        Assert-NoReparsePoint -Path $finalPath
+        Assert-TrustedOwnerSid -Path $finalPath
+    }
+
     $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureInput)
     $rawText = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
     $plainValue = $rawText.Trim()
@@ -126,6 +282,9 @@ finally {
     $rawText = $null
     if ($bstr -ne [System.IntPtr]::Zero) {
         [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    }
+    if ($null -ne $secureInput) {
+        $secureInput.Dispose()
     }
     if ($tmpPath -ne '' -and (Test-Path -LiteralPath $tmpPath)) {
         Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue

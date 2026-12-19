@@ -172,18 +172,17 @@ class TestDoctorCLI(unittest.TestCase):
                 os.chmod(locked, stat.S_IRUSR | stat.S_IWUSR)
 
     def test_python_chain_pass_and_tamper_detection(self) -> None:
+        if sys.platform == "win32":
+            # In CI where the mail-keygate Windows Service is not registered, --python-chain must fail closed.
+            r_unreg = _run_doctor(["--python-chain", "--port", str(self.port)])
+            self.assertEqual(r_unreg.returncode, 1, r_unreg.stdout)
+            self.assertIn("FAIL:", r_unreg.stdout)
+            return
+
         r_ok = _run_doctor(["--python-chain", "--port", str(self.port)])
         self.assertEqual(r_ok.returncode, 0, r_ok.stdout)
-        if sys.platform == "win32":
-            expected_label = "PASS: Administrators/SYSTEM"
-        elif sys.platform == "darwin":
-            expected_label = "PASS: root:wheel"
-        else:
-            expected_label = "PASS: root:root"
+        expected_label = "PASS: root:wheel" if sys.platform == "darwin" else "PASS: root:root"
         self.assertIn(expected_label, r_ok.stdout)
-
-        if sys.platform == "win32":
-            return
 
         # Tampered non-root ownership
         fake_nonroot = types.SimpleNamespace(st_uid=501, st_gid=20, st_mode=stat.S_IFREG | 0o755)
@@ -234,16 +233,18 @@ class TestDoctorCLI(unittest.TestCase):
             )
 
         # Helper to build fake ACL + ACE + SID buffers and verify LocalFree accounting
-        def _run_security_mock(owner_sid: str, aces: list[tuple[int, int, int, str]], *, reparse_at: str | None = None):
+        def _run_security_mock(
+            owner_sid: str,
+            aces: list[tuple[int, int, int, str]],
+            *,
+            reparse_at: str | None = None,
+            owner_by_path: dict[str, str] | None = None,
+        ):
             allocated_sd_bufs = []
             freed_ptrs: list[int] = []
             sid_map: dict[int, str] = {}
             str_bufs = []
             ace_bufs = []
-
-            owner_buf = ctypes.create_string_buffer(8)
-            owner_addr = ctypes.addressof(owner_buf)
-            sid_map[owner_addr] = owner_sid
 
             acl_obj = doctor_mod._ACL(AclRevision=2, Sbz1=0, AclSize=64, AceCount=len(aces), Sbz2=0)
             acl_addr = ctypes.addressof(acl_obj)
@@ -261,12 +262,17 @@ class TestDoctorCLI(unittest.TestCase):
 
             class _FakeAdvapi:
                 def GetNamedSecurityInfoW(
-                    self, _path, _obj_type, _sec_info, ppsid_owner, _ppsid_group, ppdacl, _ppsacl, ppsd
+                    self, path, _obj_type, _sec_info, ppsid_owner, _ppsid_group, ppdacl, _ppsacl, ppsd
                 ):
                     sd_buf = ctypes.create_string_buffer(16)
                     allocated_sd_bufs.append(sd_buf)
                     if ppsid_owner is not None:
-                        ctypes.cast(ppsid_owner, ctypes.POINTER(ctypes.c_void_p)).contents.value = owner_addr
+                        eff_owner = owner_by_path.get(path, owner_sid) if owner_by_path else owner_sid
+                        obuf = ctypes.create_string_buffer(8)
+                        allocated_sd_bufs.append(obuf)
+                        oaddr = ctypes.addressof(obuf)
+                        sid_map[oaddr] = eff_owner
+                        ctypes.cast(ppsid_owner, ctypes.POINTER(ctypes.c_void_p)).contents.value = oaddr
                     ctypes.cast(ppdacl, ctypes.POINTER(ctypes.c_void_p)).contents.value = acl_addr
                     ctypes.cast(ppsd, ctypes.POINTER(ctypes.c_void_p)).contents.value = ctypes.addressof(sd_buf)
                     return 0
@@ -303,7 +309,8 @@ class TestDoctorCLI(unittest.TestCase):
                     kernel32=_FakeKernel(),
                     resolve_service=False,
                 )
-            expected_sd_ptrs = [ctypes.addressof(b) for b in allocated_sd_bufs]
+            # Only the 16-byte security descriptor buffers are freed via LocalFree
+            expected_sd_ptrs = [ctypes.addressof(b) for b in allocated_sd_bufs if len(b) == 16]
             expected_str_ptrs = [ctypes.addressof(b) for b in str_bufs]
             for ptr in expected_sd_ptrs + expected_str_ptrs:
                 self.assertIn(ptr, freed_ptrs)
@@ -321,23 +328,44 @@ class TestDoctorCLI(unittest.TestCase):
         self.assertTrue(ok_pass)
         self.assertTrue(freed_pass)
 
-        # FAIL: ACCESS_ALLOWED_ACE granting write mask to Users / Authenticated Users / Everyone
-        for bad_sid in ("S-1-5-32-545", "S-1-5-11", "S-1-1-0"):
-            with self.subTest(bad_sid=bad_sid):
+        # FAIL: ACCESS_ALLOWED_ACE granting write or FILE_DELETE_CHILD to Users / Authenticated Users / Everyone / INTERACTIVE
+        for bad_sid in ("S-1-5-32-545", "S-1-5-11", "S-1-1-0", "S-1-5-4"):
+            with self.subTest(bad_sid=bad_sid, mask="FILE_WRITE_DATA"):
                 ok_bad, _ = _run_security_mock(
                     "S-1-5-18",
-                    [(0x00, 0, 0x00000002, bad_sid)],  # FILE_WRITE_DATA
+                    [(0x00, 0, 0x00000002, bad_sid)],
                 )
                 self.assertFalse(ok_bad)
+            with self.subTest(bad_sid=bad_sid, mask="FILE_DELETE_CHILD"):
+                ok_dc, _ = _run_security_mock(
+                    "S-1-5-18",
+                    [(0x00, 0, 0x00000040, bad_sid)],
+                )
+                self.assertFalse(ok_dc)
 
-        # FAIL: untrusted owner SID
+        # FAIL: untrusted owner SID on target file
         ok_owner, _ = _run_security_mock("S-1-5-32-545", [])
         self.assertFalse(ok_owner)
+
+        # FAIL: trusted target file owner, but untrusted parent directory owner SID
+        parent_dir = os.path.join(self.tmpdir.name, "ProgramFiles", "Python312")
+        ok_parent_owner, _ = _run_security_mock(
+            "S-1-5-32-544",
+            [],
+            owner_by_path={parent_dir: "S-1-5-32-545"},
+        )
+        self.assertFalse(ok_parent_owner)
 
         # FAIL: reparse point on target file
         target_path = os.path.join(self.tmpdir.name, "ProgramFiles", "Python312", "python.exe")
         ok_rep, _ = _run_security_mock("S-1-5-32-544", [], reparse_at=target_path)
         self.assertFalse(ok_rep)
+
+        # FAIL-CLOSED: sc.exe qc failure returns False when no explicit python_bin is given
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(
+            doctor_mod, "_resolve_windows_python_bin", return_value=None
+        ):
+            self.assertFalse(doctor_mod.check_python_root_chain())
 
     def test_foreign_route_unreachable_exits_2(self) -> None:
         closed_port = _free_port()

@@ -53,6 +53,16 @@ DEFAULT_WAIT_HINT_MS = 10000
 SHUTDOWN_JOIN_TIMEOUT = 10.0
 
 
+def _write_stderr(msg: str) -> None:
+    if sys.stderr is None:
+        return
+    try:
+        sys.stderr.write(msg)
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+
+
 class SERVICE_STATUS(ctypes.Structure):
     """Win32 SERVICE_STATUS structure (28 bytes across Win32/Win64)."""
 
@@ -137,6 +147,8 @@ class ServiceController:
         self._status_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._stopped_reported = False
+        self._stop_pending_emitted = False
+        self._stop_checkpoint = 0
         self._handler_cb: Any = None
 
     def _report_status(
@@ -164,9 +176,31 @@ class ServiceController:
                 dwWaitHint=wait_hint,
             )
             ok = bool(self._advapi32.SetServiceStatus(self._status_handle, ctypes.byref(status)))
-            if state == SERVICE_STOPPED:
+            if state == SERVICE_STOP_PENDING:
+                self._stop_pending_emitted = True
+                if check_point > self._stop_checkpoint:
+                    self._stop_checkpoint = check_point
+            elif state == SERVICE_STOPPED:
                 self._stopped_reported = True
             return ok
+
+    def _report_stop_pending(self) -> bool:
+        with self._status_lock:
+            if not self._status_handle or self._stopped_reported:
+                return False
+            self._stop_checkpoint += 1
+            cp = self._stop_checkpoint
+            status = SERVICE_STATUS(
+                dwServiceType=SERVICE_WIN32_OWN_PROCESS,
+                dwCurrentState=SERVICE_STOP_PENDING,
+                dwControlsAccepted=0,
+                dwWin32ExitCode=NO_ERROR,
+                dwServiceSpecificExitCode=0,
+                dwCheckPoint=cp,
+                dwWaitHint=DEFAULT_WAIT_HINT_MS,
+            )
+            self._stop_pending_emitted = True
+            return bool(self._advapi32.SetServiceStatus(self._status_handle, ctypes.byref(status)))
 
     def handle_control(
         self,
@@ -178,12 +212,7 @@ class ServiceController:
         """SCM HandlerEx callback invoked on stop, shutdown, or interrogate."""
         if control_code in (SERVICE_CONTROL_STOP, SERVICE_CONTROL_SHUTDOWN):
             if not self._stop_event.is_set():
-                self._report_status(
-                    SERVICE_STOP_PENDING,
-                    controls_accepted=0,
-                    check_point=1,
-                    wait_hint=DEFAULT_WAIT_HINT_MS,
-                )
+                self._report_stop_pending()
                 self._stop_event.set()
             return NO_ERROR
         if control_code == SERVICE_CONTROL_INTERROGATE:
@@ -240,12 +269,7 @@ class ServiceController:
         finally:
             if httpd is not None:
                 if worker is not None and worker.is_alive():
-                    self._report_status(
-                        SERVICE_STOP_PENDING,
-                        controls_accepted=0,
-                        check_point=1,
-                        wait_hint=DEFAULT_WAIT_HINT_MS,
-                    )
+                    self._report_stop_pending()
                     try:
                         httpd.shutdown()
                     except Exception:
@@ -269,7 +293,7 @@ class ServiceController:
 def run_service() -> int:
     """Connect to the Windows Service Control Manager and block until stopped."""
     if sys.platform != "win32":
-        sys.stderr.write("win_service.py requires Windows Service Control Manager (win32)\n")
+        _write_stderr("win_service.py requires Windows Service Control Manager (win32)\n")
         return 1
 
     advapi32 = _load_win32_advapi32()
@@ -286,7 +310,7 @@ def run_service() -> int:
     ok = advapi32.StartServiceCtrlDispatcherW(table)
     if not ok:
         err = ctypes.get_last_error()
-        sys.stderr.write(f"StartServiceCtrlDispatcherW failed (error={err})\n")
+        _write_stderr(f"StartServiceCtrlDispatcherW failed (error={err})\n")
         return 1
     return 0
 
@@ -295,32 +319,37 @@ def check_types() -> int:
     """Validate ctypes structures, constants, and server.build_server without SCM."""
     expected_status_size = 7 * ctypes.sizeof(ctypes.c_uint32)
     if ctypes.sizeof(SERVICE_STATUS) != expected_status_size:
-        sys.stderr.write(
+        _write_stderr(
             f"unexpected SERVICE_STATUS size: {ctypes.sizeof(SERVICE_STATUS)} != {expected_status_size}\n"
         )
         return 1
 
     expected_entry_size = 2 * ctypes.sizeof(ctypes.c_void_p)
     if ctypes.sizeof(SERVICE_TABLE_ENTRYW) != expected_entry_size:
-        sys.stderr.write(
+        _write_stderr(
             f"unexpected SERVICE_TABLE_ENTRYW size: {ctypes.sizeof(SERVICE_TABLE_ENTRYW)} != {expected_entry_size}\n"
         )
         return 1
 
     if SERVICE_NAME != "mail-keygate":
-        sys.stderr.write(f"unexpected SERVICE_NAME: {SERVICE_NAME!r}\n")
+        _write_stderr(f"unexpected SERVICE_NAME: {SERVICE_NAME!r}\n")
         return 1
 
     if (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) != 0x05:
-        sys.stderr.write("unexpected SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN mask\n")
+        _write_stderr("unexpected SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN mask\n")
         return 1
 
     if not callable(getattr(server_mod, "build_server", None)):
-        sys.stderr.write("server.build_server is missing or not callable\n")
+        _write_stderr("server.build_server is missing or not callable\n")
         return 1
 
     _make_callback_types()
-    print(f"OK service={SERVICE_NAME} status_bytes={ctypes.sizeof(SERVICE_STATUS)}")
+    if sys.stdout is not None:
+        try:
+            sys.stdout.write(f"OK service={SERVICE_NAME} status_bytes={ctypes.sizeof(SERVICE_STATUS)}\n")
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            pass
     return 0
 
 
@@ -329,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
     if args == ["--check-types"]:
         return check_types()
     if args:
-        sys.stderr.write("usage: win_service.py [--check-types]\n")
+        _write_stderr("usage: win_service.py [--check-types]\n")
         return 2
     return run_service()
 

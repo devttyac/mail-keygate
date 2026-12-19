@@ -167,7 +167,7 @@ Typed exceptions: `MailKeygateError` (base), `BadRequestError` (`400`/`413`), `P
 Read [CONTRIBUTING.md](CONTRIBUTING.md) and run the verification suite from [.github/workflows/ci.yml](.github/workflows/ci.yml) before opening a pull request:
 
 ```bash
-/usr/bin/python3 -I -m py_compile src/__init__.py src/config.py src/redact.py src/imap_client.py src/smtp_client.py src/server.py src/client.py src/doctor.py examples/client_example.py
+/usr/bin/python3 -I -m py_compile src/__init__.py src/config.py src/redact.py src/imap_client.py src/smtp_client.py src/server.py src/client.py src/doctor.py src/win_service.py examples/client_example.py
 /usr/bin/python3 -I src/config.py --validate examples/policies.gmail-readonly.json
 /usr/bin/python3 -I src/config.py --validate examples/policies.digest-sender.json
 /bin/bash -n scripts/install.sh scripts/set-key.sh scripts/uninstall.sh scripts/linux/install.sh scripts/linux/set-key.sh scripts/linux/uninstall.sh
@@ -182,4 +182,4 @@ Released under the [MIT License](LICENSE).
 
 ## Security
 
-Review the threat model, accepted limits (`L1`–`L9`), and private vulnerability reporting instructions in [SECURITY.md](SECURITY.md).
+Review the threat model, accepted limits (`L1`–`L9`, `W1`–`W2`), and private vulnerability reporting instructions in [SECURITY.md](SECURITY.md).

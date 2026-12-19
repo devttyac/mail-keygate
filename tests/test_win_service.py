@@ -10,6 +10,7 @@ import sysconfig
 import threading
 import time
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SRC_DIR = os.path.join(REPO_ROOT, "src")
@@ -156,12 +157,42 @@ class TestWinService(unittest.TestCase):
                 self.assertEqual(fake_adv.statuses[1]["wait_hint"], 0)
 
                 self.assertIn(win_service.SERVICE_STOP_PENDING, states[2:-1])
-                stop_pending = [s for s in fake_adv.statuses[2:-1] if s["state"] == win_service.SERVICE_STOP_PENDING][0]
-                self.assertEqual(stop_pending["check_point"], 1)
-                self.assertEqual(stop_pending["wait_hint"], 10000)
+                stop_pendings = [s for s in fake_adv.statuses[2:-1] if s["state"] == win_service.SERVICE_STOP_PENDING]
+                checkpoints = [s["check_point"] for s in stop_pendings]
+                self.assertEqual(checkpoints, list(range(1, len(checkpoints) + 1)))
+                for sp in stop_pendings:
+                    self.assertEqual(sp["wait_hint"], 10000)
 
                 self.assertEqual(states[-1], win_service.SERVICE_STOPPED)
                 self.assertEqual(fake_adv.statuses[-1]["win32_exit"], 0)
+
+    def test_service_main_handles_none_stdout_cleanly(self) -> None:
+        fake_adv = _FakeAdvapi32()
+        fake_srv = _FakeServer()
+        ctrl = win_service.ServiceController(
+            fake_adv,
+            server_factory=lambda: fake_srv,
+            join_timeout=3.0,
+        )
+
+        with mock.patch.object(sys, "stdout", None), mock.patch.object(sys, "stderr", None):
+            t = threading.Thread(target=ctrl.service_main, daemon=True)
+            t.start()
+            self.assertTrue(fake_srv.serve_started.wait(timeout=3.0))
+            deadline = time.time() + 3.0
+            while len(fake_adv.statuses) < 2 and time.time() < deadline:
+                time.sleep(0.01)
+            rc = ctrl.handle_control(win_service.SERVICE_CONTROL_STOP)
+            self.assertEqual(rc, win_service.NO_ERROR)
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive())
+
+        states = [s["state"] for s in fake_adv.statuses]
+        self.assertEqual(states[0], win_service.SERVICE_START_PENDING)
+        self.assertEqual(states[1], win_service.SERVICE_RUNNING)
+        self.assertIn(win_service.SERVICE_STOP_PENDING, states[2:-1])
+        self.assertEqual(states[-1], win_service.SERVICE_STOPPED)
+        self.assertEqual(fake_adv.statuses[-1]["win32_exit"], 0)
 
     def test_startup_failure_reports_stopped_nonzero(self) -> None:
         fake_adv = _FakeAdvapi32()

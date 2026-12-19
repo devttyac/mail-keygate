@@ -31,6 +31,25 @@ $TrustedOwnerSids = @(
     'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # TrustedInstaller
 )
 
+$UntrustedWriteSids = @(
+    'S-1-5-32-545', # Users
+    'S-1-5-11',     # Authenticated Users
+    'S-1-1-0',      # Everyone
+    'S-1-5-4'       # INTERACTIVE
+)
+
+# GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER
+$WriteAccessMask = (
+    [int64]0x40000000 -bor
+    [int64]0x10000000 -bor
+    [int64]0x00000002 -bor
+    [int64]0x00000004 -bor
+    [int64]0x00000040 -bor
+    [int64]0x00010000 -bor
+    [int64]0x00040000 -bor
+    [int64]0x00080000
+)
+
 $SrcPyFiles = @(
     '__init__.py',
     'config.py',
@@ -57,6 +76,69 @@ function Get-PythonExecutable {
     return [System.IO.Path]::GetFullPath($cmd.Source)
 }
 
+function Get-PathChain {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $chain = @()
+    $cur = [System.IO.Path]::GetFullPath($Path)
+    while (-not [string]::IsNullOrEmpty($cur)) {
+        $chain += $cur
+        $parent = [System.IO.Path]::GetDirectoryName($cur)
+        if ([string]::IsNullOrEmpty($parent) -or [string]::Equals($parent, $cur, [System.StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        $cur = $parent
+    }
+    return $chain
+}
+
+function Assert-NoReparsePoint {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "STOP: Reparse point or symlink refused: $Path"
+    }
+}
+
+function Assert-TrustedOwnerSid {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($TrustedOwnerSids -notcontains $ownerSid) {
+        throw "STOP: Untrusted owner SID ($ownerSid) for $Path"
+    }
+}
+
+function Assert-NoUntrustedWriteAce {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+    foreach ($rule in $rules) {
+        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+            continue
+        }
+        if (($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) {
+            continue
+        }
+        $rightsVal = [int64]($rule.FileSystemRights.value__)
+        if (($rightsVal -band $WriteAccessMask) -eq 0) {
+            continue
+        }
+        $sid = try {
+            $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        }
+        catch {
+            $rule.IdentityReference.Value
+        }
+        if ($UntrustedWriteSids -contains $sid) {
+            throw "STOP: Untrusted write ACE for SID ($sid) on $Path"
+        }
+    }
+}
+
 function Assert-SafePythonInterpreter {
     param([Parameter(Mandatory = $true)][string]$PythonExe)
 
@@ -72,24 +154,17 @@ function Assert-SafePythonInterpreter {
         }
     }
 
-    $item = Get-Item -LiteralPath $PythonExe -Force -ErrorAction Stop
-    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-        throw "STOP: Reparse point refused for Python interpreter: $PythonExe"
-    }
-
-    $acl = Get-Acl -LiteralPath $PythonExe -ErrorAction Stop
-    $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-    if ($TrustedOwnerSids -notcontains $ownerSid) {
-        throw "STOP: Untrusted Python interpreter owner SID ($ownerSid) for $PythonExe"
-    }
-}
-
-function Assert-NoReparsePoint {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
-    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
-    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-        throw "STOP: Reparse point or symlink refused: $Path"
+    $chain = Get-PathChain -Path $PythonExe
+    for ($idx = 0; $idx -lt $chain.Count; $idx++) {
+        $comp = $chain[$idx]
+        Assert-NoReparsePoint -Path $comp
+        $root = [System.IO.Path]::GetPathRoot($comp)
+        $isRoot = [string]::Equals($comp, $root, [System.StringComparison]::OrdinalIgnoreCase)
+        if ($idx -gt 0 -and $isRoot) {
+            continue
+        }
+        Assert-TrustedOwnerSid -Path $comp
+        Assert-NoUntrustedWriteAce -Path $comp
     }
 }
 
@@ -100,6 +175,14 @@ function Invoke-IcaclsChecked {
     if ($LASTEXITCODE -ne 0) {
         throw "STOP: icacls.exe failed (exit $LASTEXITCODE) with args: $($Arguments -join ' ')"
     }
+}
+
+function Assert-DestinationSafe {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    Assert-NoReparsePoint -Path $Path
+    Invoke-IcaclsChecked -Arguments @($Path, '/setowner', '*S-1-5-32-544')
+    Assert-TrustedOwnerSid -Path $Path
 }
 
 function Invoke-ScRaw {
@@ -148,7 +231,7 @@ function Get-HealthJsonNoProxy {
     }
 }
 
-function Set-Utf8NoBomFile {
+function Write-Utf8NoBomFile {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string]$Content
@@ -231,32 +314,68 @@ if ($confirm -ne 'yes') {
     throw 'STOP: Installation aborted by user.'
 }
 
+# Verify any existing destination paths are not reparse points and are owned by Administrators before touching them
+foreach ($destPath in @($InstallDir, $DataDir, $KeysDir, $PoliciesDest, $CanaryDest)) {
+    if (Test-Path -LiteralPath $destPath) {
+        Assert-DestinationSafe -Path $destPath
+    }
+}
+
+# Stop and remove any existing service BEFORE updating files in $InstallDir
+$existingSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+if ($existingSvc) {
+    if ($existingSvc.Status -ne 'Stopped') {
+        Stop-Service -Name $ServiceName -Force
+        Start-Sleep -Seconds 1
+    }
+    Invoke-ScRaw -RawArguments ("delete {0}" -f $ServiceName)
+    Start-Sleep -Seconds 1
+}
+
 # Stage runtime modules and PowerShell scripts into C:\Program Files\mail-keygate\
 if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 }
+Assert-DestinationSafe -Path $InstallDir
 foreach ($name in $SrcPyFiles) {
-    Copy-Item -LiteralPath (Join-Path (Join-Path $RepoRoot 'src') $name) -Destination (Join-Path $InstallDir $name) -Force
+    $destFile = Join-Path $InstallDir $name
+    if (Test-Path -LiteralPath $destFile) {
+        Assert-NoReparsePoint -Path $destFile
+    }
+    Copy-Item -LiteralPath (Join-Path (Join-Path $RepoRoot 'src') $name) -Destination $destFile -Force
 }
 foreach ($name in $PsFiles) {
-    Copy-Item -LiteralPath (Join-Path (Join-Path $RepoRoot 'scripts\windows') $name) -Destination (Join-Path $InstallDir $name) -Force
+    $destFile = Join-Path $InstallDir $name
+    if (Test-Path -LiteralPath $destFile) {
+        Assert-NoReparsePoint -Path $destFile
+    }
+    Copy-Item -LiteralPath (Join-Path (Join-Path $RepoRoot 'scripts\windows') $name) -Destination $destFile -Force
 }
 
 # Create %ProgramData%\mail-keygate\ and keys\ and lock to SYSTEM/Administrators first
 if (-not (Test-Path -LiteralPath $DataDir -PathType Container)) {
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
 }
+Assert-DestinationSafe -Path $DataDir
 Invoke-IcaclsChecked -Arguments @($DataDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
 
 if (-not (Test-Path -LiteralPath $KeysDir -PathType Container)) {
     New-Item -ItemType Directory -Path $KeysDir -Force | Out-Null
 }
+Assert-DestinationSafe -Path $KeysDir
 Invoke-IcaclsChecked -Arguments @($KeysDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
 
-# Install policies.json (always install when -Config supplied or when destination absent)
-if (($Config -ne '') -or (-not (Test-Path -LiteralPath $PoliciesDest -PathType Leaf))) {
-    Copy-Item -LiteralPath $ConfigToValidate -Destination $PoliciesDest -Force
+# Install policies.json (skip copy if -Config points directly to $PoliciesDest)
+$resolvedConfigPath = [System.IO.Path]::GetFullPath($ConfigToValidate)
+$resolvedPoliciesDest = [System.IO.Path]::GetFullPath($PoliciesDest)
+$isSamePoliciesFile = [string]::Equals($resolvedConfigPath, $resolvedPoliciesDest, [System.StringComparison]::OrdinalIgnoreCase)
+if (-not $isSamePoliciesFile -and (($Config -ne '') -or (-not (Test-Path -LiteralPath $PoliciesDest -PathType Leaf)))) {
+    if (Test-Path -LiteralPath $PoliciesDest) {
+        Assert-DestinationSafe -Path $PoliciesDest
+    }
+    Copy-Item -LiteralPath $resolvedConfigPath -Destination $resolvedPoliciesDest -Force
 }
+Assert-DestinationSafe -Path $PoliciesDest
 
 # Generate 32-hex canary.key (UTF-8 no BOM) if absent
 if (-not (Test-Path -LiteralPath $CanaryDest -PathType Leaf)) {
@@ -265,30 +384,21 @@ if (-not (Test-Path -LiteralPath $CanaryDest -PathType Leaf)) {
         $bytes = New-Object byte[] 16
         $rng.GetBytes($bytes)
         $hex = ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
-        Set-Utf8NoBomFile -Path $CanaryDest -Content "$hex`n"
+        Write-Utf8NoBomFile -Path $CanaryDest -Content "$hex`n"
     }
     finally {
         $rng.Dispose()
     }
 }
+Assert-DestinationSafe -Path $CanaryDest
 
-# Register or update Windows Service with explicitly quoted -I -B binPath=
+# Register Windows Service with explicitly quoted -I -B binPath=
 $ServiceScript = Join-Path $InstallDir 'win_service.py'
-$existingSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-if ($existingSvc) {
-    if ($existingSvc.Status -ne 'Stopped') {
-        Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Seconds 1
-    }
-    Invoke-ScRaw -RawArguments ("delete {0}" -f $ServiceName)
-    Start-Sleep -Seconds 1
-}
-
 $scCreateArgs = 'create {0} start= auto obj= "{1}" binPath= "\"{2}\" -I -B \"{3}\""' -f $ServiceName, $ServiceAccount, $PythonExe, $ServiceScript
 Invoke-ScRaw -RawArguments $scCreateArgs
 Invoke-ScRaw -RawArguments ('failure {0} reset= 86400 actions= restart/5000/restart/15000/restart/30000' -f $ServiceName)
 
-# Apply final locale-independent SID ACLs on all 4 targets
+# Apply final locale-independent SID ACLs on all targets
 Invoke-IcaclsChecked -Arguments @(
     $InstallDir,
     '/inheritance:r',
@@ -358,7 +468,7 @@ $DoctorPy = Join-Path $InstallDir 'doctor.py'
 & $PythonExe -I -B $DoctorPy --all
 $doctorExit = $LASTEXITCODE
 if ($doctorExit -ne 0) {
-    Write-Warning "doctor.py --all exited with status $doctorExit"
+    throw "STOP: Post-install verification doctor.py --all failed (exit $doctorExit)."
 }
 
 Write-Output 'Done.'
