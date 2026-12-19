@@ -16,6 +16,7 @@ import json
 import os
 import re
 import signal
+import socket
 import sys
 import threading
 import time
@@ -406,6 +407,13 @@ class MailKeygateServer(http.server.ThreadingHTTPServer):
             try:
                 request.settimeout(SATURATION_WRITE_TIMEOUT)
                 request.sendall(resp)
+                request.shutdown(socket.SHUT_WR)
+                request.settimeout(0.1)
+                if request.recv(4096):
+                    request.setblocking(False)
+                    for _ in range(3):
+                        if not request.recv(4096):
+                            break
             except OSError:
                 pass
             finally:
