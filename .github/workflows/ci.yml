@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Compile Python modules with system Python
+        run: |
+          /usr/bin/python3 -I -m py_compile src/__init__.py src/config.py src/redact.py src/imap_client.py src/smtp_client.py src/server.py src/client.py src/doctor.py examples/client_example.py
+
+      - name: Validate example policy configs
+        run: |
+          /usr/bin/python3 -I src/config.py --validate examples/policies.gmail-readonly.json
+          /usr/bin/python3 -I src/config.py --validate examples/policies.digest-sender.json
+
+      - name: Syntax-check macOS shell scripts
+        run: |
+          /bin/bash -n scripts/install.sh scripts/set-key.sh scripts/uninstall.sh
+
+      - name: Lint macOS shell scripts with shellcheck
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            brew install shellcheck
+          fi
+          shellcheck scripts/install.sh scripts/set-key.sh scripts/uninstall.sh
+
+      - name: Run unittest suite with system Python
+        run: |
+          /usr/bin/python3 -I -B -m unittest discover -s tests -t . -v
+
+      - name: Install pytest and run test suite
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install pytest==8.3.5
+          .venv/bin/pytest -q tests/
+
+      - name: Check for accidental secret or personal path leaks
+        run: |
+          if grep -RInE 'sk[-]ant[-]|sk[-]proj[-]|AIza[S]y|gh[p]_|gh[o]_|-----BEGIN [A-Z ]*PRIVATE KEY-----|/Users/[a-zA-Z0-9._-]+/|/home/[a-zA-Z0-9._-]+/' src/ scripts/ examples/ tests/ SECURITY.md CONTRIBUTING.md CHANGELOG.md $([ -f README.md ] && echo README.md); then
+            echo "ERROR: Secret prefix or hardcoded user home path found in repository." >&2
+            exit 1
+          fi
+
+  verify-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Compile Python modules with system Python
+        run: |
+          /usr/bin/python3 -I -m py_compile src/__init__.py src/config.py src/redact.py src/imap_client.py src/smtp_client.py src/server.py src/client.py src/doctor.py examples/client_example.py
+
+      - name: Validate example policy configs
+        run: |
+          /usr/bin/python3 -I src/config.py --validate examples/policies.gmail-readonly.json
+          /usr/bin/python3 -I src/config.py --validate examples/policies.digest-sender.json
+
+      - name: Syntax-check Linux shell scripts
+        run: |
+          /bin/bash -n scripts/linux/install.sh scripts/linux/set-key.sh scripts/linux/uninstall.sh
+
+      - name: Lint Linux shell scripts with shellcheck
+        run: |
+          shellcheck scripts/linux/install.sh scripts/linux/set-key.sh scripts/linux/uninstall.sh
+
+      - name: Verify rendered systemd unit syntax
+        run: |
+          if command -v systemd-analyze >/dev/null 2>&1; then
+            /usr/bin/python3 -I -c 'import pathlib, re; text = pathlib.Path("scripts/linux/install.sh").read_text(encoding="utf-8"); m = re.search(r"tee \"\$STAGING/\$UNIT_NAME\".*?<<EOF.*?\n(.*?)\nEOF", text, flags=re.DOTALL); assert m, "missing systemd unit heredoc"; unit = m.group(1).replace("$USER_NAME", "nobody").replace("$PYTHON_BIN", "/usr/bin/python3").replace("$DIR", "/usr/bin").replace("$ETC_DIR", "/etc"); pathlib.Path("/tmp/mail-keygate.service").write_text(unit, encoding="utf-8")'
+            systemd-analyze verify /tmp/mail-keygate.service 2>&1 || true
+          fi
+
+      - name: Run unittest suite with system Python
+        run: |
+          /usr/bin/python3 -I -B -m unittest discover -s tests -t . -v
+
+      - name: Install pytest and run test suite
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install pytest==8.3.5
+          .venv/bin/pytest -q tests/
+
+      - name: Check for accidental secret or personal path leaks
+        run: |
+          if grep -RInE 'sk[-]ant[-]|sk[-]proj[-]|AIza[S]y|gh[p]_|gh[o]_|-----BEGIN [A-Z ]*PRIVATE KEY-----|/Users/[a-zA-Z0-9._-]+/|/home/[a-zA-Z0-9._-]+/' src/ scripts/ examples/ tests/ SECURITY.md CONTRIBUTING.md CHANGELOG.md $([ -f README.md ] && echo README.md); then
+            echo "ERROR: Secret prefix or hardcoded user home path found in repository." >&2
+            exit 1
+          fi

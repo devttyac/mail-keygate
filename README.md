@@ -1,0 +1,168 @@
+# mail-keygate
+
+Isolate IMAP and SMTP credentials under a dedicated OS system account so local AI agents and automation scripts read mailboxes and send fixed digests without accessing raw secrets.
+
+[![CI](https://img.shields.io/github/actions/workflow/status/devttyac/mail-keygate/ci.yml?branch=main&style=flat-square)](.github/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-teal.svg?style=flat-square)](LICENSE) [![Python 3.9+ stdlib](https://img.shields.io/badge/python-3.9%2B%20stdlib-teal.svg?style=flat-square)](#quick-start)
+
+[Quick Start](#quick-start) · [Architecture](#architecture) · [Policy Schema & SDK](#policy-schema-and-sdk) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+
+> [!IMPORTANT]
+> **Trust Boundary:** `mail-keygate` executes under the unprivileged `_mailgate` OS account and binds solely to `127.0.0.1:4196`. Credential files reside in `/etc/mail-keygate/keys/*.key` (`0640 root:_mailgate`), returning `EACCES` to interactive user sessions and local agents.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
+  <img alt="Minimalist three-column trust-boundary diagram showing 01 Keyless Caller (EACCES) sending local JSON requests, 02 _mailgate Policy Gate enforcing read-only IMAP and pinned SMTP policies, and 03 TLS 1.2+ Mail Upstream on ports 993 and 465" src="assets/architecture-light.svg" width="840">
+</picture>
+
+## Security & Operational Guarantees
+
+<table>
+  <tr>
+    <td width="50%"><strong>OS UID Key Isolation</strong><br>Removes mail app passwords from dotfiles, shell profiles, and shared Keychain ACLs behind kernel DAC permissions.</td>
+    <td width="50%"><strong>Read-Only IMAP &amp; Pinned SMTP</strong><br>Locks mailbox reads to non-mutating inspection and restricts outbound mail to fixed senders, allowlisted recipients, and rate limits.</td>
+  </tr>
+  <tr>
+    <td width="50%"><strong>Hardened Loopback &amp; SDK</strong><br>Runs on Python 3.9+ stdlib with zero dependencies and ships a typed client that bypasses ambient proxy variables.</td>
+    <td width="50%"><strong>Secret Scrubbing &amp; Anti-Smuggling</strong><br>Redacts credential variants before returning payloads or errors while rejecting chunked framing, browser origins, and foreign hosts.</td>
+  </tr>
+</table>
+
+## Quick Start
+
+Install the service, store a mail credential, and verify OS isolation in three steps:
+
+```bash
+# 1. Install on macOS (use ./scripts/linux/install.sh on Linux; pass --config <file> to customize)
+/usr/bin/env -i /bin/bash --noprofile --norc ./scripts/install.sh
+
+# 2. Store a credential interactively via hidden prompt
+/usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/mail-keygate/set-key.sh mail-readonly
+
+# 3. Verify OS isolation and Python chain integrity
+/usr/bin/python3 -I -B /usr/local/libexec/mail-keygate/doctor.py --all
+```
+
+Run `/usr/bin/python3 -I -B examples/client_example.py` for an end-to-end SDK check, or remove the daemon, keys, and `_mailgate` account with `/usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/mail-keygate/uninstall.sh`.
+
+Expected `doctor.py --all` output (`root:wheel` on macOS; `root:root` on Linux):
+
+```text
+== mail-keygate doctor (--all)
+  [1/4] --intruder       BLOCKED: READ-DENIED
+  [2/4] --foreign-route  BLOCKED: refused
+  [3/4] --trusted-health PASS: present
+  [4/4] --python-chain   PASS: root:wheel
+RESULT: PASS
+```
+
+## Architecture
+
+```mermaid
+graph LR
+  accDescr: Keyless caller sends local JSON requests across the OS trust boundary to the _mailgate policy gate, which validates framing and policy before loading a 0640 key file for transient TLS 1.2+ IMAP 993 or SMTP 465 connections and scrubbing secrets on exit.
+  subgraph UserSpace ["User UID (Keyless)"]
+    Caller["Local Agent / SDK"]
+    Denied["Key Read (EACCES)"]
+  end
+  subgraph GateSpace ["_mailgate UID (127.0.0.1:4196)"]
+    Gate["HTTP Framing Gate"]
+    Policy["Pre-Key Policy Check"]
+    Vault["Keys (0640 root:_mailgate)"]
+    Redactor["Secret Scrubber"]
+  end
+  subgraph UpstreamSpace ["Mail Providers (TLS 1.2+)"]
+    IMAP["IMAP4_SSL (:993)"]
+    SMTP["SMTP_SSL (:465)"]
+  end
+  Caller -->|HTTP JSON| Gate
+  Caller -.->|Blocked| Denied
+  Gate --> Policy
+  Policy --> Vault
+  Policy -->|EXAMINE + PEEK| IMAP
+  Policy -->|Fixed From + To| SMTP
+  IMAP --> Redactor
+  SMTP --> Redactor
+  Redactor -->|Redacted JSON| Caller
+```
+
+*Local callers submit keyless JSON requests to `_mailgate`, which evaluates profile policy before reading `0640` key files, connecting over TLS 1.2+, and scrubbing secrets.*
+
+1. **Daemon launch:** `launchd` (`com.devttyac.mail-keygate`) on macOS and `systemd` (`mail-keygate.service`) on Linux start `/usr/bin/python3 -I -B /usr/local/libexec/mail-keygate/server.py` as `_mailgate`.
+2. **HTTP framing gate:** `server.py` enforces a single `127.0.0.1:<port>` or `localhost:<port>` `Host` header, blocks `Origin` (`403`) and `Transfer-Encoding` (`400`), requires one non-negative integer `Content-Length`, parses strict JSON without duplicate keys, and rejects unknown action fields.
+3. **Pre-key policy check:** Before loading `/etc/mail-keygate/keys/<key_id>.key`, the daemon checks profile registration, `allowed_folders`, `allowed_recipients`, forbidden SMTP headers, and attachment constraints; SMTP requests also verify credential availability (`503`) before consuming a `_SendRateLimiter` window slot (`429`).
+4. **Transient TLS 1.2+ transport:** `imap_client.py` contains zero `smtplib` imports and opens short-lived `IMAP4_SSL` port `993` sessions using `EXAMINE` and `BODY.PEEK[]`, while `smtp_client.py` opens `SMTP_SSL` port `465` sessions with a pinned sender and single recipient.
+5. **Secret cleanup:** `redact_secret()` scrubs exact UTF-8, base64, and URL-encoded secret bytes to `[REDACTED]` across responses and sanitized errors, clears `password = None` in `finally`, and writes metadata-only logs.
+
+<details id="policy-schema-and-sdk">
+<summary>Policy schema, HTTP endpoints, Python SDK, CLI flags, limits, and service hardening</summary>
+
+### Policy Schema (`/etc/mail-keygate/policies.json`)
+
+| Section | Key Fields | Enforced Defaults &amp; Invariants |
+|---|---|---|
+| Top-level | `port`, `accounts`, `profiles` | `port` `4196` (`1024`–`65535`); rejects duplicate JSON keys and unknown fields. |
+| `accounts.<id>` | `username`, `key_id`, `imap`, `smtp` | Strict bare email `username`; lowercase public DNS `host` on IMAP `993` or SMTP `465`. |
+| `profiles.<id>` | `account`, `imap_read`, `smtp_send` | Requires at least one capability referencing a matching account endpoint. |
+| `imap_read` | `allowed_folders`, `allow_any_folder`, `allow_list_folders`, `allow_search_query`, `allow_raw_rfc822`, `max_messages_per_request`, `max_body_bytes`, `default_timeout_seconds` | `EXAMINE` + `BODY.PEEK[]` hardcoded; `1`–`200` messages (default `50`), `1024`–`2097152` body bytes (default `262144`), `5`–`120s` timeout (default `30`). |
+| `smtp_send` | `fixed_from`, `allowed_recipients`, `allow_attachments`, `allowed_attachment_mime_types`, `max_attachment_bytes`, `max_sends_per_window`, `window_seconds`, `default_timeout_seconds` | `fixed_from` must match account `username`; `1`–`25` recipients; MIME allowlist `text/plain`, `text/csv`, `application/json`; forbids `Cc`, `Bcc`, `Reply-To`, `In-Reply-To`, `References`, `Resent-*`, `Return-Receipt-To`, `Disposition-Notification-To`, `X-Original-To`, `Delivered-To`. |
+
+Bundled configs in `examples/`: [`examples/policies.gmail-readonly.json`](examples/policies.gmail-readonly.json) (`alerts-reader` profile) and [`examples/policies.digest-sender.json`](examples/policies.digest-sender.json) (`digest-sender` profile).
+
+### HTTP Endpoints
+
+| Method &amp; Path | Auth / Gate Behavior |
+|---|---|
+| `GET /health` | Reports daemon status, per-account key presence (`present`/`absent`), and profile capabilities. |
+| `GET /v1/canary/status` | Verifies `_mailgate` can read `canary.key` (`200`) or reports `absent` (`503`). |
+| `POST /v1/profiles/<id>/imap/list-folders` | Lists IMAP mailboxes when `allow_list_folders` is `true` (`403` otherwise). |
+| `POST /v1/profiles/<id>/imap/search` | Searches one allowlisted folder via `EXAMINE`; supports `since_date`, `query`, `limit`, `order`, `include_metadata`, `include_headers`. |
+| `POST /v1/profiles/<id>/imap/fetch` | Fetches UIDs via `BODY.PEEK[]`; caps cumulative fetch at `18 MiB` and raw RFC822 parts at `2 MiB`. |
+| `POST /v1/profiles/<id>/smtp/send` | Sends one message from `fixed_from` to `to` (defaults when one recipient is configured) under `max_sends_per_window` / `window_seconds`. |
+
+### Python Client SDK (`src/client.py`)
+
+`MailKeygateClient` builds `urllib.request.build_opener(urllib.request.ProxyHandler({}))` to bypass `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`, and sets `X-Mail-Keygate-Timeout` (`5`–`120s`, client default `35s` with `+5s` socket headroom):
+
+```python
+from client import MailKeygateClient, PolicyRefusedError, RateLimitError
+
+client = MailKeygateClient()
+uids = client.search("alerts-reader", "INBOX", limit=5).get("uids", [])
+if uids:
+    messages = client.fetch("alerts-reader", "INBOX", uids[:2])
+```
+
+Typed exceptions: `MailKeygateError` (base), `BadRequestError` (`400`/`413`), `PolicyRefusedError` (`403`), `RateLimitError` (`429` with `.retry_after_seconds`), `UpstreamMailError` (`502`/`504`), `ServiceUnavailableError` (`503`), and `DaemonUnreachableError`.
+
+### CLI Flags, Environment Variables, Caps &amp; Service Hardening
+
+- **CLI tools:** `install.sh` (`--config <path>`, `--preflight-only`), `set-key.sh <key-or-account-id>`, `doctor.py` (`--all` \| `--intruder` \| `--foreign-route` \| `--trusted-health` \| `--python-chain`, plus `--port`, `--config`, `--canary-path`), and `src/config.py` (`--validate`, `--port`, `--list-keys`, `--list-profiles`, `--accounts-for-key`, `--key-file`).
+- **Environment variables:** `MAIL_KEYGATE_CONFIG` (overrides `/etc/mail-keygate/policies.json`), `MAIL_KEYGATE_KEY_DIR` (overrides `/etc/mail-keygate/keys`), and `MAIL_KEYGATE_PORT` (port precedence: `--port` &gt; `MAIL_KEYGATE_PORT` &gt; `policies.json` &gt; `4196`).
+- **Operational caps:** `BoundedSemaphore(16)` concurrency limit (`503`), `10 MB` request body cap (`413`), `20 MB` response body cap (`502`), `18 MiB` cumulative IMAP fetch cap (`502`), `2 MiB` raw RFC822 cap, and `30s` client read timeout.
+- **macOS (`launchd`) &amp; Linux (`systemd`) hardening:** macOS `com.devttyac.mail-keygate` runs `/usr/bin/python3 -I -B` as `_mailgate:_mailgate` with `RunAtLoad`, `KeepAlive`, `root:wheel` Python chain checks, and `sudo -k`. Linux `mail-keygate.service` sets `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `UMask=0077`, and `ReadOnlyPaths=/etc/mail-keygate /usr/local/libexec/mail-keygate`.
+- **Accepted limits (`L1`–`L9`):** Protects against raw key reads, not authorized loopback profile use (`L1`), `root` compromise (`L2`), or untrusted email prompt content (`L4`). Review all nine limits in [SECURITY.md](SECURITY.md).
+
+</details>
+
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and run the verification suite from [.github/workflows/ci.yml](.github/workflows/ci.yml) before opening a pull request:
+
+```bash
+/usr/bin/python3 -I -m py_compile src/__init__.py src/config.py src/redact.py src/imap_client.py src/smtp_client.py src/server.py src/client.py src/doctor.py examples/client_example.py
+/usr/bin/python3 -I src/config.py --validate examples/policies.gmail-readonly.json
+/usr/bin/python3 -I src/config.py --validate examples/policies.digest-sender.json
+/bin/bash -n scripts/install.sh scripts/set-key.sh scripts/uninstall.sh scripts/linux/install.sh scripts/linux/set-key.sh scripts/linux/uninstall.sh
+shellcheck scripts/install.sh scripts/set-key.sh scripts/uninstall.sh scripts/linux/install.sh scripts/linux/set-key.sh scripts/linux/uninstall.sh
+/usr/bin/python3 -I -B -m unittest discover -s tests -t . -v
+python3 -m venv .venv && .venv/bin/pip install pytest==8.3.5 && .venv/bin/pytest -q tests/
+```
+
+## License
+
+Released under the [MIT License](LICENSE).
+
+## Security
+
+Review the threat model, accepted limits (`L1`–`L9`), and private vulnerability reporting instructions in [SECURITY.md](SECURITY.md).

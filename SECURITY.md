@@ -1,0 +1,56 @@
+# Security Policy & Threat Model
+
+## Security Objective
+
+`mail-keygate` isolates IMAP and SMTP mail credentials from interactive macOS or Linux user accounts (and all AI coding agents, CLI tools, and scripts running under those accounts) using Layer 1 OS discretionary access control (DAC) and a hardened localhost daemon running under a dedicated unprivileged system user (`_mailgate`).
+
+---
+
+## Threat Model
+
+### In Scope (Defended)
+
+1. **Direct credential exfiltration by interactive users or AI agents:** `/etc/mail-keygate/keys` is `0750 root:_mailgate` and each credential file is `0640 root:_mailgate`. Processes running as the interactive user receive `EACCES` on read, directory listing, modification, or deletion.
+2. **Environment variable scraping:** Mail passwords are never exported into shell profiles, `.env` files, or child process environments.
+3. **SSRF, arbitrary endpoint routing, and credential forwarding:** `policies.json` is `root:wheel 0644` (macOS) or `root:root 0644` (Linux). Only strictly validated public DNS hostnames on TLS-only IMAP port `993` and SMTP port `465` are permitted (no IP literals, no `localhost`, no starttls, no environment proxies).
+4. **Mailbox mutation and unauthorized folder access:** The IMAP engine contains zero `smtplib` imports and zero mutating IMAP commands. Every folder is opened strictly via `EXAMINE` and read via `BODY.PEEK[]` / `BODY.PEEK[HEADER.FIELDS (...)]`, gated against per-profile `allowed_folders` before reading any credential file.
+5. **Recipient abuse and header injection:** SMTP profiles pin `fixed_from` to the account username, enforce an explicit `allowed_recipients` allowlist, reject forbidden headers (`Cc`, `Bcc`, `Reply-To`, `In-Reply-To`, `References`, `Resent-*`, `Return-Receipt-To`, `Disposition-Notification-To`, `X-Original-To`, `Delivered-To`), validate attachment MIME types and sizes, and enforce sliding-window per-profile send rate limits.
+6. **Browser CSRF and DNS rebinding:** Requests containing an `Origin` header are rejected (`403`). Only a single `Host` header matching `127.0.0.1:<port>` or `localhost:<port>` is accepted.
+7. **HTTP request smuggling and DoS:** `Transfer-Encoding` is rejected (`400`); missing, duplicate, negative, or non-integer `Content-Length` is rejected (`400`); truncated bodies are rejected (`400`); request bodies are capped at 10 MB (`413`), response bodies at 20 MB (`502`), IMAP fetches at 18 MiB cumulative (`502`), client sockets time out after 30s, and concurrent handler threads are capped at 16 (`503` on saturation).
+8. **Credential reflection in responses or logs:** `redact_secret()` scrubs exact UTF-8, base64, and URL-encoded credential forms to `[REDACTED]` in responses and sanitized errors before clearing `password = None` in `finally`. Logs emit sanitized metadata only.
+9. **Interpreter and installer tampering:** The daemon executes OS-owned `/usr/bin/python3 -I -B`. Lifecycle scripts require clean-environment invocation (`env -i /bin/bash --noprofile --norc`), verify `root:wheel` (macOS) or `root:root` (Linux) across `/usr/bin/python3`'s symlink chain, stage files atomically in `0700`/`0600` directories, display SHA-256 fingerprints before `sudo`, and revoke cached `sudo` credentials on exit (`sudo -k`).
+
+---
+
+## Accepted Limits (`L1`–`L9`)
+
+`mail-keygate` does not claim to solve every threat class. Review these nine accepted limits before deploying:
+
+- **L1 — Authorized loopback usage and RAM rate-limit state:** Any local process under the interactive user account can invoke authorized profiles on `127.0.0.1:4196`. `_SendRateLimiter` counters live in daemon memory and reset on daemon restart or `set-key.sh` kickstart (which requires `sudo`). Mitigate by separating `imap_read` and `smtp_send` across distinct profiles, disabling `smtp_send` on interactive profiles, and pinning narrow folder and recipient allowlists.
+- **L2 — Root compromise:** If an attacker obtains `root` on the host, OS UID isolation is defeated. Never run AI agents with `sudo` or passwordless `sudo`.
+- **L3 — Same-host `sudo` social engineering:** Installs and upgrades trust reviewed code approved at `sudo`. Verify reported SHA-256 fingerprints before approving `install.sh`.
+- **L4 — Untrusted email payloads and unencrypted loopback traffic:** Email bodies and headers retrieved via `imap/search` and `imap/fetch` originate from untrusted external senders; clients must apply prompt-injection boundaries and `mail-keygate` enforces byte caps. Loopback HTTP traffic (`127.0.0.1:4196`) never carries stored passwords, but callers must disable ambient proxy variables (`ProxyHandler({})`, as implemented in `MailKeygateClient`) to prevent `HTTP_PROXY`/`ALL_PROXY` redirection.
+- **L5 — Exact/encoded redaction boundaries:** `redact_secret()` scrubs exact UTF-8, base64, and URL-encoded credential variants. Exotic encodings (such as hex or reversed strings) or truncated substrings are not heuristically matched.
+- **L6 — Daemon and upstream availability dependency:** Mail transport depends on the local daemon (`127.0.0.1:4196`) and upstream TLS ports `993`/`465`. Clients must fail closed rather than falling back to plaintext local credential files.
+- **L7 — Externally leaked credentials:** Host `policies.json` cannot constrain remote logins made using a credential leaked outside the host. `0640 root:_mailgate` prevents local user-UID reads.
+- **L8 — Legacy plaintext key retirement:** During migration from user-readable credential files, plaintext files remain exposed until deleted. Operators must retire legacy plaintext `.key` files immediately after verifying `mail-keygate` operation.
+- **L9 — Interactive `sudo` terminal posture and platform scope:** `install.sh` and `set-key.sh` run `sudo` interactively under `env -i /bin/bash --noprofile --norc`, printing parent process chains and shell RC timestamps, reading secrets silently (`read -rs`), and running `sudo -k` on exit. Supports macOS (`launchd` + `dscl`) and Linux (`systemd` + `useradd`); Windows is not supported.
+
+---
+
+## App Passwords vs OAuth Testing Mode
+
+For personal IMAP/SMTP automation, isolating a mail App Password under `_mailgate` avoids Google Cloud OAuth `Testing` publishing status, where unverified apps expire refresh tokens every 7 days and require repeated manual re-consent. Storing the App Password in `/etc/mail-keygate/keys/<key_id>.key` (`0640 root:_mailgate`) keeps the credential out of user dotfiles and avoids blanket Keychain ACLs for `/usr/bin/python3` or `/usr/bin/security`.
+
+---
+
+## Reporting a Vulnerability
+
+Do not open a public GitHub issue for security vulnerabilities.
+
+Report vulnerabilities privately via GitHub Security Advisories on `https://github.com/devttyac/mail-keygate/security/advisories/new`. Include:
+- Affected file(s) and commit SHA or release tag.
+- Minimal reproduction steps or proof of concept.
+- Impact assessment relative to the threat model above.
+
+You can expect an acknowledgement within 72 hours.

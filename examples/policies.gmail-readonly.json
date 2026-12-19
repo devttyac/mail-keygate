@@ -1,0 +1,31 @@
+{
+  "port": 4196,
+  "accounts": {
+    "mail-readonly": {
+      "username": "alerts@example.com",
+      "key_id": "mail-readonly",
+      "imap": {
+        "host": "imap.example.com",
+        "port": 993
+      }
+    }
+  },
+  "profiles": {
+    "alerts-reader": {
+      "account": "mail-readonly",
+      "imap_read": {
+        "allowed_folders": [
+          "INBOX",
+          "Alerts"
+        ],
+        "allow_any_folder": false,
+        "allow_list_folders": false,
+        "allow_search_query": false,
+        "allow_raw_rfc822": false,
+        "max_messages_per_request": 50,
+        "max_body_bytes": 131072,
+        "default_timeout_seconds": 30
+      }
+    }
+  }
+}

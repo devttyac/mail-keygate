@@ -1,0 +1,285 @@
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+SRC_DIR = os.path.join(REPO_ROOT, "src")
+SCRIPTS_DIR = os.path.join(REPO_ROOT, "scripts")
+LINUX_SCRIPTS_DIR = os.path.join(SCRIPTS_DIR, "linux")
+ALL_SCRIPTS = [
+    os.path.join(SCRIPTS_DIR, "install.sh"),
+    os.path.join(SCRIPTS_DIR, "set-key.sh"),
+    os.path.join(SCRIPTS_DIR, "uninstall.sh"),
+    os.path.join(LINUX_SCRIPTS_DIR, "install.sh"),
+    os.path.join(LINUX_SCRIPTS_DIR, "set-key.sh"),
+    os.path.join(LINUX_SCRIPTS_DIR, "uninstall.sh"),
+]
+
+
+def _is_macos_sandboxed() -> bool:
+    if sys.platform != "darwin":
+        return False
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    return libc.sandbox_check(os.getpid(), None, 0) != 0
+
+
+class TestLifecycleScripts(unittest.TestCase):
+    def test_bash_syntax_all_six_scripts(self) -> None:
+        res = subprocess.run(["/bin/bash", "-n"] + ALL_SCRIPTS, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_inline_python_snippets_compile_on_python39(self) -> None:
+        for script_path in (
+            os.path.join(SCRIPTS_DIR, "install.sh"),
+            os.path.join(SCRIPTS_DIR, "set-key.sh"),
+            os.path.join(SCRIPTS_DIR, "uninstall.sh"),
+            os.path.join(LINUX_SCRIPTS_DIR, "install.sh"),
+            os.path.join(LINUX_SCRIPTS_DIR, "set-key.sh"),
+        ):
+            with open(script_path, "r", encoding="utf-8") as f:
+                text = f.read()
+            blocks = re.findall(r"-I\s+-c\s+'(.*?)'", text, flags=re.DOTALL)
+            self.assertTrue(blocks, f"expected inline python3 -I -c snippet in {script_path}")
+            for idx, code in enumerate(blocks):
+                res = subprocess.run(
+                    ["/usr/bin/python3", "-I", "-c", "import sys; compile(sys.stdin.read(), '<inline>', 'exec')"],
+                    input=code,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"{script_path} block {idx}: {res.stderr}")
+
+    def test_all_scripts_reject_dirty_env(self) -> None:
+        dirty_env = {"EVIL_INJECTED_VAR": "1"}
+        for script_path in ALL_SCRIPTS:
+            with self.subTest(script=os.path.relpath(script_path, REPO_ROOT)):
+                res = subprocess.run(
+                    ["/bin/bash", "--noprofile", "--norc", script_path],
+                    env=dirty_env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("environment variable", res.stderr.lower())
+
+    def test_install_and_uninstall_reject_non_tty(self) -> None:
+        for script_path in (
+            os.path.join(SCRIPTS_DIR, "install.sh"),
+            os.path.join(SCRIPTS_DIR, "uninstall.sh"),
+            os.path.join(LINUX_SCRIPTS_DIR, "install.sh"),
+            os.path.join(LINUX_SCRIPTS_DIR, "uninstall.sh"),
+        ):
+            with self.subTest(script=os.path.relpath(script_path, REPO_ROOT)):
+                res = subprocess.run(
+                    ["/bin/bash", "--noprofile", "--norc", script_path],
+                    env={},
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertTrue(
+                    "terminal" in res.stderr.lower() or "installed copy exists" in res.stderr.lower(),
+                    res.stderr,
+                )
+
+    def test_install_rejects_unknown_argument(self) -> None:
+        for script_path in (
+            os.path.join(SCRIPTS_DIR, "install.sh"),
+            os.path.join(LINUX_SCRIPTS_DIR, "install.sh"),
+        ):
+            res = subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", script_path, "--bogus"],
+                env={},
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("unknown argument", res.stderr.lower())
+
+    def test_set_key_contracts_and_min_key_len(self) -> None:
+        for script_path in (
+            os.path.join(SCRIPTS_DIR, "set-key.sh"),
+            os.path.join(LINUX_SCRIPTS_DIR, "set-key.sh"),
+        ):
+            with open(script_path, "r", encoding="utf-8") as f:
+                text = f.read()
+            self.assertIn("--key-file", text)
+            self.assertIn("--accounts-for-key", text)
+            self.assertIn("--list-keys", text)
+            self.assertIn("read -rs", text)
+            self.assertIn("len(s) < 12", text)
+            self.assertIn("accounts", text)
+
+            res = subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", script_path],
+                env={},
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("usage", res.stderr.lower())
+
+    def test_installers_include_all_runtime_modules_including_redact(self) -> None:
+        expected_py = {
+            "__init__.py",
+            "config.py",
+            "redact.py",
+            "imap_client.py",
+            "smtp_client.py",
+            "server.py",
+            "client.py",
+            "doctor.py",
+        }
+        for script_path in (
+            os.path.join(SCRIPTS_DIR, "install.sh"),
+            os.path.join(LINUX_SCRIPTS_DIR, "install.sh"),
+        ):
+            with open(script_path, "r", encoding="utf-8") as f:
+                text = f.read()
+            for fname in expected_py:
+                self.assertIn(fname, text, f"{fname} missing from {script_path}")
+
+    def test_systemd_unit_hardening_directives_present(self) -> None:
+        linux_install = os.path.join(LINUX_SCRIPTS_DIR, "install.sh")
+        with open(linux_install, "r", encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r'tee "\$STAGING/\$UNIT_NAME".*?<<EOF.*?\n(.*?)\nEOF', text, flags=re.DOTALL)
+        self.assertIsNotNone(m, "missing systemd unit heredoc")
+        unit = m.group(1)
+        required_lines = [
+            "User=$USER_NAME",
+            "Group=$USER_NAME",
+            "ExecStart=$PYTHON_BIN -I -B $DIR/server.py",
+            "Restart=on-failure",
+            "UMask=0077",
+            "StandardOutput=journal",
+            "StandardError=journal",
+            "SyslogIdentifier=mail-keygate",
+            "NoNewPrivileges=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "PrivateTmp=yes",
+            "PrivateDevices=yes",
+            "ProtectKernelTunables=yes",
+            "ProtectKernelModules=yes",
+            "ProtectControlGroups=yes",
+            "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+            "RestrictNamespaces=yes",
+            "LockPersonality=yes",
+            "MemoryDenyWriteExecute=yes",
+            "ReadOnlyPaths=$ETC_DIR $DIR",
+        ]
+        for req in required_lines:
+            self.assertIn(req, unit, f"missing systemd directive: {req}")
+
+    def test_platform_install_preflight_only_and_refusals(self) -> None:
+        if sys.platform == "darwin":
+            if _is_macos_sandboxed():
+                self.skipTest("OS sandbox active; skipping unsandboxed macOS preflight test")
+            installer = os.path.join(SCRIPTS_DIR, "install.sh")
+            expected_chain_label = "(root:wheel)"
+            expected_script_prefix = "scripts"
+        elif sys.platform.startswith("linux"):
+            installer = os.path.join(LINUX_SCRIPTS_DIR, "install.sh")
+            expected_chain_label = "(root:root)"
+            expected_script_prefix = "scripts/linux"
+        else:
+            self.skipTest(f"unsupported platform: {sys.platform}")
+            return
+
+        res = subprocess.run(
+            ["/bin/bash", "--noprofile", "--norc", installer, "--preflight-only"],
+            env={},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(f"Python interpreter: /usr/bin/python3 {expected_chain_label}", res.stdout)
+        for rel in (
+            "src/__init__.py",
+            "src/config.py",
+            "src/redact.py",
+            "src/imap_client.py",
+            "src/smtp_client.py",
+            "src/server.py",
+            "src/client.py",
+            "src/doctor.py",
+            f"{expected_script_prefix}/install.sh",
+            f"{expected_script_prefix}/set-key.sh",
+            f"{expected_script_prefix}/uninstall.sh",
+        ):
+            self.assertRegex(res.stdout, rf"[0-9a-f]{{64}}\s+{re.escape(rel)}")
+
+        with tempfile.TemporaryDirectory() as td:
+            bad_cfg = os.path.join(td, "bad.json")
+            with open(bad_cfg, "w", encoding="utf-8") as f:
+                json.dump({"port": 4196, "accounts": {}, "profiles": {}}, f)
+
+            link_cfg = os.path.join(td, "link.json")
+            os.symlink(bad_cfg, link_cfg)
+
+            r_sym = subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", installer, "--preflight-only", "--config", link_cfg],
+                env={},
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_sym.returncode, 0)
+            self.assertIn("symlink refused", r_sym.stderr.lower())
+
+            r_bad = subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", installer, "--preflight-only", "--config", bad_cfg],
+                env={},
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertIn("failed validation", r_bad.stderr.lower())
+
+            out_of_range_port_cfg = os.path.join(td, "out_of_range_port.json")
+            with open(out_of_range_port_cfg, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "port": 70000,
+                        "accounts": {
+                            "acc": {
+                                "username": "a@example.com",
+                                "imap": {"host": "imap.example.com", "port": 993},
+                            }
+                        },
+                        "profiles": {
+                            "prof": {
+                                "account": "acc",
+                                "imap_read": {"allowed_folders": ["INBOX"]},
+                            }
+                        },
+                    },
+                    f,
+                )
+            r_port = subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", installer, "--preflight-only", "--config", out_of_range_port_cfg],
+                env={},
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_port.returncode, 0)
+            self.assertIn("failed validation", r_port.stderr.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()
