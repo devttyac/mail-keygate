@@ -16,6 +16,7 @@ import json
 import os
 import re
 import signal
+import socket
 import sys
 import threading
 import time
@@ -82,18 +83,28 @@ ALLOWED_ACTION_KEYS: dict[str, frozenset[str]] = {
 
 
 def log_request(method: str, path: str, profile: str, status: int, elapsed_ms: int) -> None:
+    if sys.stdout is None:
+        return
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     m_s = redact_mod.sanitize_log_field(method, 16)
     p_s = redact_mod.sanitize_log_field(path, 96)
     prof_s = redact_mod.sanitize_log_field(profile, 64)
-    sys.stdout.write(f"{ts} {m_s} {p_s} {prof_s} {status} {elapsed_ms}ms\n")
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(f"{ts} {m_s} {p_s} {prof_s} {status} {elapsed_ms}ms\n")
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
 
 
 def log_info(msg: str) -> None:
+    if sys.stdout is None:
+        return
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    sys.stdout.write(f"{ts} [mail-keygate] {redact_mod.sanitize_log_field(msg, 200)}\n")
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(f"{ts} [mail-keygate] {redact_mod.sanitize_log_field(msg, 200)}\n")
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
 
 
 class MailKeygateHandler(http.server.BaseHTTPRequestHandler):
@@ -396,6 +407,13 @@ class MailKeygateServer(http.server.ThreadingHTTPServer):
             try:
                 request.settimeout(SATURATION_WRITE_TIMEOUT)
                 request.sendall(resp)
+                request.shutdown(socket.SHUT_WR)
+                request.settimeout(0.1)
+                if request.recv(4096):
+                    request.setblocking(False)
+                    for _ in range(3):
+                        if not request.recv(4096):
+                            break
             except OSError:
                 pass
             finally:
@@ -415,22 +433,39 @@ class MailKeygateServer(http.server.ThreadingHTTPServer):
             self._concurrency_sem.release()
 
 
+def build_server(
+    config_path: str | None = None,
+    key_dir: str | None = None,
+) -> MailKeygateServer:
+    """Load and validate config and construct a bound MailKeygateServer."""
+    resolved_config = (
+        config_path
+        if config_path is not None
+        else (os.environ.get("MAIL_KEYGATE_CONFIG") or cfg_mod.DEFAULT_CONFIG_PATH)
+    )
+    resolved_key_dir = (
+        key_dir
+        if key_dir is not None
+        else (os.environ.get("MAIL_KEYGATE_KEY_DIR") or cfg_mod.DEFAULT_KEY_DIR)
+    )
+    cfg = cfg_mod.load_config(resolved_config)
+    port = cfg["port"]
+    return MailKeygateServer(
+        (BIND_HOST, port),
+        MailKeygateHandler,
+        cfg=cfg,
+        key_dir=resolved_key_dir,
+    )
+
+
 def main() -> int:
-    config_path = os.environ.get("MAIL_KEYGATE_CONFIG") or cfg_mod.DEFAULT_CONFIG_PATH
-    key_dir = os.environ.get("MAIL_KEYGATE_KEY_DIR") or cfg_mod.DEFAULT_KEY_DIR
     try:
-        cfg = cfg_mod.load_config(config_path)
+        server = build_server()
     except cfg_mod.ConfigError as exc:
         log_info(f"FATAL config error: {exc}")
         return 1
 
-    port = cfg["port"]
-    server = MailKeygateServer(
-        (BIND_HOST, port),
-        MailKeygateHandler,
-        cfg=cfg,
-        key_dir=key_dir,
-    )
+    port = server.server_port
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -440,7 +475,7 @@ def main() -> int:
 
     log_info(
         f"listening on http://{BIND_HOST}:{port} "
-        f"(accounts={len(cfg['accounts'])} profiles={len(cfg['profiles'])})"
+        f"(accounts={len(server.accounts)} profiles={len(server.profiles)})"
     )
     try:
         server.serve_forever()

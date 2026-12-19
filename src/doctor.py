@@ -15,12 +15,16 @@ Zero third-party dependencies (Python 3.9+ stdlib only).
 """
 
 import argparse
+import ctypes
 import json
 import os
+import re
 import stat
+import subprocess
 import sys
 import urllib.error
 import urllib.request
+from typing import Any
 
 _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SRC_DIR not in sys.path:
@@ -32,8 +36,64 @@ else:
     import config as cfg_mod  # noqa: E402
 
 DEFAULT_CANARY_PATH = os.path.join(cfg_mod.DEFAULT_KEY_DIR, cfg_mod.CANARY_KEY_FILE)
-DEFAULT_PYTHON_BIN = "/usr/bin/python3"
+DEFAULT_PYTHON_BIN = sys.executable if sys.platform == "win32" else "/usr/bin/python3"
+SERVICE_NAME = "mail-keygate"
 TIMEOUT = 5
+
+# Windows security constants (WinNT.h / AccCtrl.h)
+_TRUSTED_OWNER_SIDS = frozenset({
+    "S-1-5-32-544",  # Administrators
+    "S-1-5-18",      # SYSTEM
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",  # TrustedInstaller
+})
+_UNTRUSTED_WRITE_SIDS = frozenset({
+    "S-1-5-32-545",  # Users
+    "S-1-5-11",      # Authenticated Users
+    "S-1-1-0",       # Everyone
+    "S-1-5-4",       # INTERACTIVE
+})
+_WRITE_ACCESS_MASK = (
+    0x40000000  # GENERIC_WRITE
+    | 0x10000000  # GENERIC_ALL
+    | 0x00000002  # FILE_WRITE_DATA
+    | 0x00000004  # FILE_APPEND_DATA
+    | 0x00000040  # FILE_DELETE_CHILD
+    | 0x00010000  # DELETE
+    | 0x00040000  # WRITE_DAC
+    | 0x00080000  # WRITE_OWNER
+)
+_SE_FILE_OBJECT = 1
+_OWNER_SECURITY_INFORMATION = 0x00000001
+_DACL_SECURITY_INFORMATION = 0x00000004
+_ACCESS_ALLOWED_ACE_TYPE = 0x00
+_INHERIT_ONLY_ACE = 0x08
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+class _ACL(ctypes.Structure):
+    _fields_ = [
+        ("AclRevision", ctypes.c_ubyte),
+        ("Sbz1", ctypes.c_ubyte),
+        ("AclSize", ctypes.c_uint16),
+        ("AceCount", ctypes.c_uint16),
+        ("Sbz2", ctypes.c_uint16),
+    ]
+
+
+class _ACE_HEADER(ctypes.Structure):
+    _fields_ = [
+        ("AceType", ctypes.c_ubyte),
+        ("AceFlags", ctypes.c_ubyte),
+        ("AceSize", ctypes.c_uint16),
+    ]
+
+
+class _ACCESS_ALLOWED_ACE(ctypes.Structure):
+    _fields_ = [
+        ("Header", _ACE_HEADER),
+        ("Mask", ctypes.c_uint32),
+        ("SidStart", ctypes.c_uint32),
+    ]
 
 
 def _opener() -> urllib.request.OpenerDirector:
@@ -102,9 +162,233 @@ def check_trusted_health(base_url: str) -> int:
         return 1
 
 
-def check_python_root_chain(python_bin: str = DEFAULT_PYTHON_BIN) -> bool:
-    """Verify every symlink hop of python_bin is owned by root:wheel/root:root and not writable."""
-    cur = python_bin
+def _parse_service_binpath_exe(sc_output: str) -> str | None:
+    """Extract the executable path from `sc.exe qc` BINARY_PATH_NAME output."""
+    match = re.search(r"BINARY_PATH_NAME\s*:\s*(.+)", sc_output)
+    if not match:
+        return None
+    raw = match.group(1).strip()
+    if not raw:
+        return None
+    if raw.startswith('"'):
+        end = raw.find('"', 1)
+        if end <= 1:
+            return None
+        return raw[1:end].strip() or None
+    return raw.split()[0].strip() or None
+
+
+def _resolve_windows_python_bin() -> str | None:
+    """Resolve target interpreter from registered service binPath; return None on failure."""
+    try:
+        res = subprocess.run(
+            ["sc.exe", "qc", SERVICE_NAME],
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT,
+        )
+        if res.returncode == 0:
+            return _parse_service_binpath_exe(res.stdout)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _is_rejected_windows_python_path(path: str) -> bool:
+    """Reject %LOCALAPPDATA% and WindowsApps App Execution Alias paths (case-insensitive)."""
+    norm = os.path.normpath(path).lower()
+    if "windowsapps" in norm:
+        return True
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        lad_norm = os.path.normpath(local_app_data).lower().rstrip("\\/")
+        if lad_norm and (norm == lad_norm or norm.startswith(lad_norm + "\\") or norm.startswith(lad_norm + "/")):
+            return True
+    return False
+
+
+def _windows_path_chain(path: str) -> list[str]:
+    """Return [path, parent, ..., root] for Windows path inspection."""
+    cur = os.path.normpath(os.path.abspath(path))
+    chain: list[str] = []
+    seen: set[str] = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        chain.append(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return chain
+
+
+def _is_reparse_or_symlink(path: str) -> bool:
+    """Return True if path cannot be lstat'd or is a symlink or NTFS reparse point."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT):
+        return True
+    return False
+
+
+def _load_win32_security_libs() -> tuple[Any, Any]:
+    """Load advapi32 and kernel32 with explicit argtypes/restypes (win32 only)."""
+    if sys.platform != "win32":
+        raise RuntimeError("Win32 security APIs are only available on Windows")
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_int,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = ctypes.c_uint32
+
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.ConvertSidToStringSidW.restype = ctypes.c_int
+
+    advapi32.GetAce.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.GetAce.restype = ctypes.c_int
+
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    return advapi32, kernel32
+
+
+def _convert_sid_to_str(sid_ptr: Any, advapi32: Any, kernel32: Any) -> str | None:
+    """Convert a Win32 PSID to string form, always freeing the allocated buffer via LocalFree."""
+    str_ptr = ctypes.c_void_p()
+    if not advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(str_ptr)):
+        return None
+    if not str_ptr.value:
+        return None
+    try:
+        return ctypes.wstring_at(str_ptr.value)
+    finally:
+        kernel32.LocalFree(str_ptr)
+
+
+def _inspect_windows_path_security(
+    path: str,
+    advapi32: Any,
+    kernel32: Any,
+    *,
+    check_owner: bool,
+) -> bool:
+    """Verify owner SID (when check_owner=True) and DACL ACCESS_ALLOWED_ACE masks."""
+    p_owner_sid = ctypes.c_void_p()
+    p_dacl = ctypes.c_void_p()
+    p_sd = ctypes.c_void_p()
+
+    sec_info = _DACL_SECURITY_INFORMATION | (_OWNER_SECURITY_INFORMATION if check_owner else 0)
+    rc = advapi32.GetNamedSecurityInfoW(
+        path,
+        _SE_FILE_OBJECT,
+        sec_info,
+        ctypes.byref(p_owner_sid) if check_owner else None,
+        None,
+        ctypes.byref(p_dacl),
+        None,
+        ctypes.byref(p_sd),
+    )
+    if rc != 0 or not p_sd.value:
+        if p_sd.value:
+            kernel32.LocalFree(p_sd)
+        return False
+
+    try:
+        if check_owner:
+            if not p_owner_sid.value:
+                return False
+            owner_sid = _convert_sid_to_str(p_owner_sid, advapi32, kernel32)
+            if owner_sid not in _TRUSTED_OWNER_SIDS:
+                return False
+
+        # NULL DACL grants full access to Everyone -> fail closed.
+        if not p_dacl.value:
+            return False
+
+        acl_header = ctypes.cast(p_dacl.value, ctypes.POINTER(_ACL)).contents
+        ace_count = int(acl_header.AceCount)
+        for idx in range(ace_count):
+            p_ace = ctypes.c_void_p()
+            if not advapi32.GetAce(p_dacl, idx, ctypes.byref(p_ace)) or not p_ace.value:
+                return False
+            header = ctypes.cast(p_ace.value, ctypes.POINTER(_ACE_HEADER)).contents
+            if header.AceType != _ACCESS_ALLOWED_ACE_TYPE:
+                continue
+            if header.AceFlags & _INHERIT_ONLY_ACE:
+                continue
+            ace = ctypes.cast(p_ace.value, ctypes.POINTER(_ACCESS_ALLOWED_ACE)).contents
+            if not (ace.Mask & _WRITE_ACCESS_MASK):
+                continue
+            sid_addr = p_ace.value + _ACCESS_ALLOWED_ACE.SidStart.offset
+            sid_str = _convert_sid_to_str(ctypes.c_void_p(sid_addr), advapi32, kernel32)
+            if sid_str is None:
+                return False
+            if sid_str in _UNTRUSTED_WRITE_SIDS:
+                return False
+        return True
+    finally:
+        kernel32.LocalFree(p_sd)
+
+
+def _check_windows_python_root_chain(
+    python_bin: str | None = None,
+    *,
+    advapi32: Any = None,
+    kernel32: Any = None,
+    resolve_service: bool | None = None,
+) -> bool:
+    """5-step Windows interpreter chain verification (fail-closed on missing service binPath)."""
+    should_resolve = (python_bin is None) if resolve_service is None else resolve_service
+    target = _resolve_windows_python_bin() if should_resolve else python_bin
+    if not target or _is_rejected_windows_python_path(target):
+        return False
+
+    chain = _windows_path_chain(target)
+    if not chain:
+        return False
+
+    for comp in chain:
+        if _is_reparse_or_symlink(comp):
+            return False
+
+    if advapi32 is None or kernel32 is None:
+        advapi32, kernel32 = _load_win32_security_libs()
+
+    for idx, comp in enumerate(chain):
+        _, tail = os.path.splitdrive(comp)
+        if idx > 0 and tail in ("\\", "/", ""):
+            # Standard Windows NTFS grants Users CreateFolders on the volume root itself.
+            continue
+        if not _inspect_windows_path_security(comp, advapi32, kernel32, check_owner=True):
+            return False
+    return True
+
+
+def check_python_root_chain(python_bin: str | None = None) -> bool:
+    """Verify interpreter ownership, reparse/symlink chain, and write permissions."""
+    if sys.platform == "win32":
+        return _check_windows_python_root_chain(python_bin)
+    cur = DEFAULT_PYTHON_BIN if python_bin is None else python_bin
     seen: set[str] = set()
     while True:
         if cur in seen:
@@ -124,8 +408,13 @@ def check_python_root_chain(python_bin: str = DEFAULT_PYTHON_BIN) -> bool:
         cur = target if os.path.isabs(target) else os.path.normpath(os.path.join(os.path.dirname(cur), target))
 
 
-def check_python_chain(python_bin: str = DEFAULT_PYTHON_BIN) -> int:
-    root_label = "root:wheel" if sys.platform == "darwin" else "root:root"
+def check_python_chain(python_bin: str | None = None) -> int:
+    if sys.platform == "win32":
+        root_label = "Administrators/SYSTEM"
+    elif sys.platform == "darwin":
+        root_label = "root:wheel"
+    else:
+        root_label = "root:root"
     if check_python_root_chain(python_bin):
         print(f"PASS: {root_label}")
         return 0
