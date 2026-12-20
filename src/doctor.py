@@ -46,12 +46,7 @@ _TRUSTED_OWNER_SIDS = frozenset({
     "S-1-5-18",      # SYSTEM
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",  # TrustedInstaller
 })
-_UNTRUSTED_WRITE_SIDS = frozenset({
-    "S-1-5-32-545",  # Users
-    "S-1-5-11",      # Authenticated Users
-    "S-1-1-0",       # Everyone
-    "S-1-5-4",       # INTERACTIVE
-})
+_TRUSTED_WRITE_SIDS = _TRUSTED_OWNER_SIDS
 _WRITE_ACCESS_MASK = (
     0x40000000  # GENERIC_WRITE
     | 0x10000000  # GENERIC_ALL
@@ -66,6 +61,7 @@ _SE_FILE_OBJECT = 1
 _OWNER_SECURITY_INFORMATION = 0x00000001
 _DACL_SECURITY_INFORMATION = 0x00000004
 _ACCESS_ALLOWED_ACE_TYPE = 0x00
+_ACCESS_ALLOWED_OBJECT_ACE_TYPE = 0x05
 _INHERIT_ONLY_ACE = 0x08
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
@@ -182,9 +178,11 @@ def _windows_system_exe(name: str) -> str | None:
     """Resolve an executable inside Windows System32 via GetSystemDirectoryW; fail closed."""
     if sys.platform != "win32":
         return None
-    windll = getattr(ctypes, "windll", None)
-    kernel32 = getattr(windll, "kernel32", None) if windll is not None else None
-    get_sys_dir = getattr(kernel32, "GetSystemDirectoryW", None) if kernel32 is not None else None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    except (AttributeError, OSError):
+        return None
+    get_sys_dir = getattr(kernel32, "GetSystemDirectoryW", None)
     if get_sys_dir is None:
         return None
     get_sys_dir.argtypes = [ctypes.c_wchar_p, ctypes.c_uint]
@@ -217,6 +215,7 @@ def _resolve_windows_python_bin() -> str | None:
             [sc_exe, "qc", SERVICE_NAME],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=TIMEOUT,
         )
         if res.returncode == 0:
@@ -364,6 +363,8 @@ def _inspect_windows_path_security(
             if not advapi32.GetAce(p_dacl, idx, ctypes.byref(p_ace)) or not p_ace.value:
                 return False
             header = ctypes.cast(p_ace.value, ctypes.POINTER(_ACE_HEADER)).contents
+            if header.AceType == _ACCESS_ALLOWED_OBJECT_ACE_TYPE:
+                return False
             if header.AceType != _ACCESS_ALLOWED_ACE_TYPE:
                 continue
             if header.AceFlags & _INHERIT_ONLY_ACE:
@@ -375,7 +376,7 @@ def _inspect_windows_path_security(
             sid_str = _convert_sid_to_str(ctypes.c_void_p(sid_addr), advapi32, kernel32)
             if sid_str is None:
                 return False
-            if sid_str in _UNTRUSTED_WRITE_SIDS:
+            if sid_str not in _TRUSTED_WRITE_SIDS:
                 return False
         return True
     finally:

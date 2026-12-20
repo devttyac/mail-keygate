@@ -320,7 +320,11 @@ class TestLifecycleScripts(unittest.TestCase):
         self.assertIn("/setowner", install_text)
         self.assertIn("*S-1-5-32-544", install_text)
         self.assertIn("*S-1-5-18", install_text)
-        self.assertIn("S-1-5-4", install_text)
+        self.assertIn("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", install_text)
+        self.assertIn("$TrustedWriteSids -notcontains $sid", install_text)
+        self.assertNotIn("$UntrustedWriteSids", install_text)
+        self.assertNotIn("'S-1-5-4'", install_text)
+        self.assertIn("PropagationFlags]::InheritOnly", install_text)
         self.assertIn("NT SERVICE\\", install_text)
         self.assertIn("Assert-NoReparsePoint", install_text)
         self.assertIn("Get-PathChain", install_text)
@@ -345,13 +349,40 @@ class TestLifecycleScripts(unittest.TestCase):
             set_key_text = f.read()
         self.assertIn("$IcaclsExe", set_key_text)
         self.assertIn("$ScExe qc", set_key_text)
-        self.assertIn("[System.IO.File]::Replace(", set_key_text)
+        self.assertIn("[System.IO.File]::Replace($tmpPath, $finalPath, [NullString]::Value)", set_key_text)
+        self.assertIsNone(
+            re.search(r"File\]::Replace\([^)]*\$null\s*\)", set_key_text),
+            "File::Replace must use [NullString]::Value, never PowerShell $null",
+        )
+        replace_idx = set_key_text.index("[System.IO.File]::Replace($tmpPath, $finalPath, [NullString]::Value)")
+        self.assertIn("Invoke-IcaclsChecked", set_key_text[:replace_idx])
+        self.assertIn("Invoke-IcaclsChecked", set_key_text[replace_idx:])
+        exists_block = set_key_text[set_key_text.index("if (Test-Path -LiteralPath $finalPath) {"):]
+        pre_replace_segment = exists_block[:exists_block.index("[System.IO.File]::Replace(")]
+        post_replace_segment = exists_block[
+            exists_block.index("[System.IO.File]::Replace("):exists_block.index("else {")
+        ]
+        self.assertIn("Invoke-IcaclsChecked", pre_replace_segment)
+        self.assertIn("$finalPath", pre_replace_segment)
+        self.assertIn("Invoke-IcaclsChecked", post_replace_segment)
         self.assertIn("[System.IO.File]::Move(", set_key_text)
         self.assertNotIn("Get-Command -Name 'python.exe'", set_key_text)
         self.assertIn("Assert-NoReparsePoint", set_key_text)
         self.assertIn("Get-PathChain", set_key_text)
-        self.assertIn("Assert-NoUntrustedWriteAce", set_key_text)
-        self.assertIn("S-1-5-4", set_key_text)
+        self.assertIn("Assert-NoUntrustedWriteAce -Path $KeysDir", set_key_text)
+        self.assertLess(
+            set_key_text.index("Assert-TrustedOwnerSid -Path $KeysDir"),
+            set_key_text.index("Assert-NoUntrustedWriteAce -Path $KeysDir"),
+        )
+        self.assertLess(
+            set_key_text.index("Assert-NoUntrustedWriteAce -Path $KeysDir"),
+            set_key_text.index("$tmpPath = Join-Path $KeysDir"),
+        )
+        self.assertIn("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", set_key_text)
+        self.assertIn("$TrustedWriteSids -notcontains $sid", set_key_text)
+        self.assertNotIn("$UntrustedWriteSids", set_key_text)
+        self.assertNotIn("'S-1-5-4'", set_key_text)
+        self.assertIn("PropagationFlags]::InheritOnly", set_key_text)
         self.assertIn("--key-file", set_key_text)
         self.assertIn("-AsSecureString", set_key_text)
         self.assertIn("ZeroFreeBSTR", set_key_text)
@@ -365,6 +396,28 @@ class TestLifecycleScripts(unittest.TestCase):
             uninstall_text = f.read()
         self.assertIn("$ScExe delete", uninstall_text)
         self.assertIn("Assert-NoReparsePoint", uninstall_text)
+        self.assertIn("Assert-TrustedOwnerSid", uninstall_text)
+        self.assertIn("Assert-TrustedOwnerSid -Path $InstallDir", uninstall_text)
+        self.assertIn("Assert-TrustedOwnerSid -Path $DataDir", uninstall_text)
+        self.assertIn("Get-ChildItem -LiteralPath $Path -Recurse -Force -Attributes ReparsePoint", uninstall_text)
+        self.assertIn("Assert-NoDescendantReparsePoint -Path $InstallDir", uninstall_text)
+        self.assertIn("Assert-NoDescendantReparsePoint -Path $DataDir", uninstall_text)
+        self.assertLess(
+            uninstall_text.index("Assert-TrustedOwnerSid -Path $InstallDir"),
+            uninstall_text.index("Remove-Item -LiteralPath $InstallDir -Recurse -Force"),
+        )
+        self.assertLess(
+            uninstall_text.index("Assert-NoDescendantReparsePoint -Path $InstallDir"),
+            uninstall_text.index("Remove-Item -LiteralPath $InstallDir -Recurse -Force"),
+        )
+        self.assertLess(
+            uninstall_text.index("Assert-TrustedOwnerSid -Path $DataDir"),
+            uninstall_text.index("Remove-Item -LiteralPath $DataDir -Recurse -Force"),
+        )
+        self.assertLess(
+            uninstall_text.index("Assert-NoDescendantReparsePoint -Path $DataDir"),
+            uninstall_text.index("Remove-Item -LiteralPath $DataDir -Recurse -Force"),
+        )
         self.assertIn("RemoveData", uninstall_text)
 
 

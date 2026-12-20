@@ -328,8 +328,41 @@ class TestDoctorCLI(unittest.TestCase):
         self.assertTrue(ok_pass)
         self.assertTrue(freed_pass)
 
-        # FAIL: ACCESS_ALLOWED_ACE granting write or FILE_DELETE_CHILD to Users / Authenticated Users / Everyone / INTERACTIVE
-        for bad_sid in ("S-1-5-32-545", "S-1-5-11", "S-1-1-0", "S-1-5-4"):
+        # PASS: trusted write SIDs allowed (SYSTEM, Administrators, TrustedInstaller)
+        for trusted_sid in (
+            "S-1-5-18",
+            "S-1-5-32-544",
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+        ):
+            with self.subTest(trusted_sid=trusted_sid):
+                ok_trusted, _ = _run_security_mock(
+                    "S-1-5-32-544",
+                    [(0x00, 0, doctor_mod._WRITE_ACCESS_MASK, trusted_sid)],
+                )
+                self.assertTrue(ok_trusted)
+
+        # PASS: INHERIT_ONLY_ACE (0x08) skipped even for unlisted SID
+        ok_io, _ = _run_security_mock(
+            "S-1-5-32-544",
+            [(0x00, doctor_mod._INHERIT_ONLY_ACE, doctor_mod._WRITE_ACCESS_MASK, "S-1-5-21-1000-2000-3000-1001")],
+        )
+        self.assertTrue(ok_io)
+
+        # FAIL: ACCESS_ALLOWED_OBJECT_ACE_TYPE (0x05) fails closed
+        ok_obj, _ = _run_security_mock(
+            "S-1-5-32-544",
+            [(0x05, 0, doctor_mod._WRITE_ACCESS_MASK, "S-1-5-18")],
+        )
+        self.assertFalse(ok_obj)
+
+        # FAIL: ACCESS_ALLOWED_ACE granting write or FILE_DELETE_CHILD to untrusted/unlisted SIDs
+        for bad_sid in (
+            "S-1-5-32-545",
+            "S-1-5-11",
+            "S-1-1-0",
+            "S-1-5-4",
+            "S-1-5-21-1000-2000-3000-1001",
+        ):
             with self.subTest(bad_sid=bad_sid, mask="FILE_WRITE_DATA"):
                 ok_bad, _ = _run_security_mock(
                     "S-1-5-18",
@@ -367,6 +400,55 @@ class TestDoctorCLI(unittest.TestCase):
         ):
             self.assertFalse(doctor_mod.check_python_root_chain())
 
+    def test_windows_system_exe_resolution_and_edge_cases(self) -> None:
+        fake_sys_dir = os.path.join(self.tmpdir.name, "System32")
+        expected_exe = os.path.join(fake_sys_dir, "sc.exe")
+
+        def _make_fake_kernel(responses: list[tuple[int, str]]):
+            calls: list[int] = []
+
+            def _get_sys_dir(buf, size):
+                idx = len(calls)
+                calls.append(size)
+                length, text = responses[idx]
+                if text:
+                    buf.value = text
+                return length
+
+            fake_k32 = types.SimpleNamespace(GetSystemDirectoryW=_get_sys_dir)
+            return fake_k32, calls
+
+        # Normal return
+        fake_k32, calls = _make_fake_kernel([(len(fake_sys_dir), fake_sys_dir)])
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(
+            doctor_mod.ctypes, "WinDLL", return_value=fake_k32, create=True
+        ) as mock_windll, mock.patch("os.path.isfile", return_value=True):
+            self.assertEqual(doctor_mod._windows_system_exe("sc.exe"), expected_exe)
+            mock_windll.assert_called_once_with("kernel32", use_last_error=True)
+            self.assertEqual(calls, [260])
+
+        # Buffer growth retry when length >= len(buf)
+        fake_k32, calls = _make_fake_kernel([(300, ""), (len(fake_sys_dir), fake_sys_dir)])
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(
+            doctor_mod.ctypes, "WinDLL", return_value=fake_k32, create=True
+        ), mock.patch("os.path.isfile", return_value=True):
+            self.assertEqual(doctor_mod._windows_system_exe("sc.exe"), expected_exe)
+            self.assertEqual(calls, [260, 301])
+
+        # length == 0 fails closed
+        fake_k32, _ = _make_fake_kernel([(0, "")])
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(
+            doctor_mod.ctypes, "WinDLL", return_value=fake_k32, create=True
+        ), mock.patch("os.path.isfile", return_value=True):
+            self.assertIsNone(doctor_mod._windows_system_exe("sc.exe"))
+
+        # Missing target executable fails closed
+        fake_k32, _ = _make_fake_kernel([(len(fake_sys_dir), fake_sys_dir)])
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(
+            doctor_mod.ctypes, "WinDLL", return_value=fake_k32, create=True
+        ), mock.patch("os.path.isfile", return_value=False):
+            self.assertIsNone(doctor_mod._windows_system_exe("sc.exe"))
+
     def test_resolve_windows_python_bin_uses_absolute_system32_sc_exe(self) -> None:
         abs_sc = r"C:\Windows\System32\sc.exe"
         sc_out = (
@@ -385,6 +467,7 @@ class TestDoctorCLI(unittest.TestCase):
             mock_sys_exe.assert_called_once_with("sc.exe")
             mock_run.assert_called_once()
             self.assertEqual(mock_run.call_args.args[0], [abs_sc, "qc", doctor_mod.SERVICE_NAME])
+            self.assertEqual(mock_run.call_args.kwargs.get("errors"), "replace")
 
         with mock.patch.object(
             doctor_mod, "_windows_system_exe", return_value=None

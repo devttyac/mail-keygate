@@ -44,12 +44,7 @@ $TrustedOwnerSids = @(
     'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # TrustedInstaller
 )
 
-$UntrustedWriteSids = @(
-    'S-1-5-32-545', # Users
-    'S-1-5-11',     # Authenticated Users
-    'S-1-1-0',      # Everyone
-    'S-1-5-4'       # INTERACTIVE
-)
+$TrustedWriteSids = $TrustedOwnerSids
 
 # GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER
 $WriteAccessMask = (
@@ -146,7 +141,7 @@ function Assert-NoUntrustedWriteAce {
         catch {
             $rule.IdentityReference.Value
         }
-        if ($UntrustedWriteSids -contains $sid) {
+        if ($TrustedWriteSids -notcontains $sid) {
             throw "STOP: Untrusted write ACE for SID ($sid) on $Path"
         }
     }

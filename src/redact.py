@@ -107,7 +107,12 @@ def load_key_file(key_dir: str, key_id: str, is_canary: bool = False) -> str:
     if is_reparse or stat.S_ISLNK(lstat_res.st_mode) or not stat.S_ISREG(lstat_res.st_mode):
         raise KeyMissingError("key file must be a regular non-symlink file")
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(full_path, flags)
     except OSError as exc:
