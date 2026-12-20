@@ -25,6 +25,19 @@ $KeysDir = Join-Path $DataDir 'keys'
 $PoliciesDest = Join-Path $DataDir 'policies.json'
 $CanaryDest = Join-Path $KeysDir 'canary.key'
 
+$SystemDir = [Environment]::GetFolderPath([Environment+SpecialFolder]::System)
+if ([string]::IsNullOrWhiteSpace($SystemDir)) {
+    throw 'STOP: Could not resolve Windows System directory.'
+}
+$ScExe = Join-Path $SystemDir 'sc.exe'
+if (-not (Test-Path -LiteralPath $ScExe -PathType Leaf)) {
+    throw "STOP: Missing system binary: $ScExe"
+}
+$IcaclsExe = Join-Path $SystemDir 'icacls.exe'
+if (-not (Test-Path -LiteralPath $IcaclsExe -PathType Leaf)) {
+    throw "STOP: Missing system binary: $IcaclsExe"
+}
+
 $TrustedOwnerSids = @(
     'S-1-5-32-544', # Administrators
     'S-1-5-18',     # SYSTEM
@@ -171,9 +184,9 @@ function Assert-SafePythonInterpreter {
 function Invoke-IcaclsChecked {
     param([Parameter(Mandatory = $true)][string[]]$Arguments)
 
-    & icacls.exe @Arguments | Out-Null
+    & $IcaclsExe @Arguments | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "STOP: icacls.exe failed (exit $LASTEXITCODE) with args: $($Arguments -join ' ')"
+        throw "STOP: $IcaclsExe failed (exit $LASTEXITCODE) with args: $($Arguments -join ' ')"
     }
 }
 
@@ -189,7 +202,7 @@ function Invoke-ScRaw {
     param([Parameter(Mandatory = $true)][string]$RawArguments)
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'sc.exe'
+    $psi.FileName = $ScExe
     $psi.Arguments = $RawArguments
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
@@ -203,7 +216,7 @@ function Invoke-ScRaw {
     $stderr = $proc.StandardError.ReadToEnd()
     $proc.WaitForExit()
     if ($proc.ExitCode -ne 0) {
-        throw "STOP: sc.exe failed (exit $($proc.ExitCode)): $RawArguments`n$stdout`n$stderr"
+        throw "STOP: $ScExe failed (exit $($proc.ExitCode)): $RawArguments`n$stdout`n$stderr"
     }
 }
 

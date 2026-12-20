@@ -367,6 +367,34 @@ class TestDoctorCLI(unittest.TestCase):
         ):
             self.assertFalse(doctor_mod.check_python_root_chain())
 
+    def test_resolve_windows_python_bin_uses_absolute_system32_sc_exe(self) -> None:
+        abs_sc = r"C:\Windows\System32\sc.exe"
+        sc_out = (
+            "[SC] QueryServiceConfig SUCCESS\n"
+            '        BINARY_PATH_NAME   : "C:\\Program Files\\Python312\\python.exe" -I -B '
+            '"C:\\Program Files\\mail-keygate\\win_service.py"\n'
+        )
+        fake_res = types.SimpleNamespace(returncode=0, stdout=sc_out)
+        with mock.patch.object(
+            doctor_mod, "_windows_system_exe", return_value=abs_sc
+        ) as mock_sys_exe, mock.patch.object(
+            doctor_mod.subprocess, "run", return_value=fake_res
+        ) as mock_run:
+            result = doctor_mod._resolve_windows_python_bin()
+            self.assertEqual(result, r"C:\Program Files\Python312\python.exe")
+            mock_sys_exe.assert_called_once_with("sc.exe")
+            mock_run.assert_called_once()
+            self.assertEqual(mock_run.call_args.args[0], [abs_sc, "qc", doctor_mod.SERVICE_NAME])
+
+        with mock.patch.object(
+            doctor_mod, "_windows_system_exe", return_value=None
+        ) as mock_sys_exe, mock.patch.object(
+            doctor_mod.subprocess, "run"
+        ) as mock_run:
+            self.assertIsNone(doctor_mod._resolve_windows_python_bin())
+            mock_sys_exe.assert_called_once_with("sc.exe")
+            mock_run.assert_not_called()
+
     def test_foreign_route_unreachable_exits_2(self) -> None:
         closed_port = _free_port()
         r_down = _run_doctor(["--foreign-route", "--port", str(closed_port)])

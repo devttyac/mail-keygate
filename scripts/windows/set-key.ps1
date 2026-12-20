@@ -29,6 +29,19 @@ $KeysDir = Join-Path $DataDir 'keys'
 $ConfigPath = Join-Path $DataDir 'policies.json'
 $MinKeyLen = 12
 
+$SystemDir = [Environment]::GetFolderPath([Environment+SpecialFolder]::System)
+if ([string]::IsNullOrWhiteSpace($SystemDir)) {
+    throw 'STOP: Could not resolve Windows System directory.'
+}
+$ScExe = Join-Path $SystemDir 'sc.exe'
+if (-not (Test-Path -LiteralPath $ScExe -PathType Leaf)) {
+    throw "STOP: Missing system binary: $ScExe"
+}
+$IcaclsExe = Join-Path $SystemDir 'icacls.exe'
+if (-not (Test-Path -LiteralPath $IcaclsExe -PathType Leaf)) {
+    throw "STOP: Missing system binary: $IcaclsExe"
+}
+
 $TrustedOwnerSids = @(
     'S-1-5-32-544', # Administrators
     'S-1-5-18',     # SYSTEM
@@ -118,9 +131,9 @@ function Assert-NoUntrustedWriteAce {
 }
 
 function Resolve-ServicePythonExecutable {
-    $scOutput = & sc.exe qc $ServiceName 2>&1
+    $scOutput = & $ScExe qc $ServiceName 2>&1
     if ($LASTEXITCODE -ne 0) {
-        throw "STOP: Failed to query service '$ServiceName' via sc.exe qc (exit $LASTEXITCODE)."
+        throw "STOP: Failed to query service '$ServiceName' via $ScExe qc (exit $LASTEXITCODE)."
     }
     $text = ($scOutput -join "`n")
     $match = [regex]::Match($text, 'BINARY_PATH_NAME\s*:\s*(.+)')
@@ -179,9 +192,9 @@ function Assert-SafePythonInterpreter {
 function Invoke-IcaclsChecked {
     param([Parameter(Mandatory = $true)][string[]]$Arguments)
 
-    & icacls.exe @Arguments | Out-Null
+    & $IcaclsExe @Arguments | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "STOP: icacls.exe failed (exit $LASTEXITCODE)."
+        throw "STOP: $IcaclsExe failed (exit $LASTEXITCODE)."
     }
 }
 
@@ -274,7 +287,20 @@ try {
         '*S-1-5-32-544:F',
         "${ServiceAccount}:R"
     )
-    Move-Item -LiteralPath $tmpPath -Destination $finalPath -Force
+    if (Test-Path -LiteralPath $finalPath) {
+        [System.IO.File]::Replace($tmpPath, $finalPath, $null)
+        Invoke-IcaclsChecked -Arguments @(
+            $finalPath,
+            '/inheritance:r',
+            '/grant:r',
+            '*S-1-5-18:F',
+            '*S-1-5-32-544:F',
+            "${ServiceAccount}:R"
+        )
+    }
+    else {
+        [System.IO.File]::Move($tmpPath, $finalPath)
+    }
     $tmpPath = ''
 }
 finally {

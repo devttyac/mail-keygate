@@ -20,14 +20,32 @@ $InstallDir = 'C:\Program Files\mail-keygate'
 $ProgramDataRoot = if ($env:ProgramData) { $env:ProgramData } else { 'C:\ProgramData' }
 $DataDir = Join-Path $ProgramDataRoot 'mail-keygate'
 
+$SystemDir = [Environment]::GetFolderPath([Environment+SpecialFolder]::System)
+if ([string]::IsNullOrWhiteSpace($SystemDir)) {
+    throw 'STOP: Could not resolve Windows System directory.'
+}
+$ScExe = Join-Path $SystemDir 'sc.exe'
+if (-not (Test-Path -LiteralPath $ScExe -PathType Leaf)) {
+    throw "STOP: Missing system binary: $ScExe"
+}
+
+function Assert-NoReparsePoint {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "STOP: Reparse point or symlink refused: $Path"
+    }
+}
+
 $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($svc) {
     if ($svc.Status -ne 'Stopped') {
         Stop-Service -Name $ServiceName -Force
     }
-    & sc.exe delete $ServiceName | Out-Null
+    & $ScExe delete $ServiceName | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "STOP: sc.exe delete $ServiceName failed (exit $LASTEXITCODE)."
+        throw "STOP: $ScExe delete $ServiceName failed (exit $LASTEXITCODE)."
     }
     Write-Output "Removed Windows Service: $ServiceName"
 }
@@ -36,6 +54,7 @@ else {
 }
 
 if (Test-Path -LiteralPath $InstallDir) {
+    Assert-NoReparsePoint -Path $InstallDir
     Remove-Item -LiteralPath $InstallDir -Recurse -Force
     Write-Output "Removed $InstallDir"
 }
@@ -49,6 +68,7 @@ if (Test-Path -LiteralPath $DataDir) {
         }
     }
     if ($shouldDelete) {
+        Assert-NoReparsePoint -Path $DataDir
         Remove-Item -LiteralPath $DataDir -Recurse -Force
         Write-Output "Removed $DataDir"
     }

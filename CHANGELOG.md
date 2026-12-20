@@ -2,6 +2,15 @@
 
 All notable changes to `mail-keygate` are documented in this file.
 
+## [1.1.1] - 2026-12-20
+
+### Fixed
+- **Windows `System32` explicit executable pinning (`scripts/windows/*.ps1`, `src/doctor.py`):** Resolved `sc.exe` and `icacls.exe` from `[Environment]::GetFolderPath([Environment+SpecialFolder]::System)` with fail-closed `Test-Path -PathType Leaf` checks across `install.ps1`, `set-key.ps1`, and `uninstall.ps1`. Added `_windows_system_exe()` (`kernel32.GetSystemDirectoryW`, buffer-growth safe, guarded behind `sys.platform == "win32"`) in `src/doctor.py` and fail-closed on missing `sc.exe` in `_resolve_windows_python_bin()`.
+- **Atomic key replacement with ACL re-lock (`scripts/windows/set-key.ps1`):** Replaced `Move-Item -Force` with `[System.IO.File]::Replace($tmpPath, $finalPath, $null)` followed by `Invoke-IcaclsChecked` re-locking `*S-1-5-18:F`, `*S-1-5-32-544:F`, and `NT SERVICE\mail-keygate:R` when overwriting an existing key, and `[System.IO.File]::Move($tmpPath, $finalPath)` when creating a new key.
+- **Reparse-point check on uninstall (`scripts/windows/uninstall.ps1`):** Added `Assert-NoReparsePoint` and enforced it before recursive removal of `$InstallDir` and `$DataDir`.
+- **Non-blocking key-file open (`src/redact.py`):** Added `getattr(os, "O_NONBLOCK", 0)` to `os.open()` flags in `load_key_file()`.
+- **Dead field cleanup (`src/win_service.py`):** Removed unused `_stop_pending_emitted` field from `ServiceController`.
+
 ## [1.1.0] - 2026-12-19
 
 ### Added

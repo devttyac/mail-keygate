@@ -178,11 +178,43 @@ def _parse_service_binpath_exe(sc_output: str) -> str | None:
     return raw.split()[0].strip() or None
 
 
+def _windows_system_exe(name: str) -> str | None:
+    """Resolve an executable inside Windows System32 via GetSystemDirectoryW; fail closed."""
+    if sys.platform != "win32":
+        return None
+    windll = getattr(ctypes, "windll", None)
+    kernel32 = getattr(windll, "kernel32", None) if windll is not None else None
+    get_sys_dir = getattr(kernel32, "GetSystemDirectoryW", None) if kernel32 is not None else None
+    if get_sys_dir is None:
+        return None
+    get_sys_dir.argtypes = [ctypes.c_wchar_p, ctypes.c_uint]
+    get_sys_dir.restype = ctypes.c_uint
+    buf = ctypes.create_unicode_buffer(260)
+    length = get_sys_dir(buf, len(buf))
+    if length == 0:
+        return None
+    if length >= len(buf):
+        buf = ctypes.create_unicode_buffer(length + 1)
+        length = get_sys_dir(buf, len(buf))
+        if length == 0 or length >= len(buf):
+            return None
+    sys_dir = buf.value
+    if not sys_dir:
+        return None
+    exe_path = os.path.join(sys_dir, name)
+    if not os.path.isfile(exe_path):
+        return None
+    return exe_path
+
+
 def _resolve_windows_python_bin() -> str | None:
     """Resolve target interpreter from registered service binPath; return None on failure."""
+    sc_exe = _windows_system_exe("sc.exe")
+    if not sc_exe:
+        return None
     try:
         res = subprocess.run(
-            ["sc.exe", "qc", SERVICE_NAME],
+            [sc_exe, "qc", SERVICE_NAME],
             capture_output=True,
             text=True,
             timeout=TIMEOUT,

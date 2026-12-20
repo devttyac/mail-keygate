@@ -304,11 +304,18 @@ class TestLifecycleScripts(unittest.TestCase):
             self.assertIn("#Requires -RunAsAdministrator", text, script_path)
             self.assertIn("Set-StrictMode -Version Latest", text, script_path)
             self.assertIn("$ErrorActionPreference = 'Stop'", text, script_path)
+            self.assertIn("GetFolderPath", text, script_path)
+            self.assertIn("SpecialFolder]::System", text, script_path)
+            self.assertIn("$ScExe", text, script_path)
             self.assertNotIn("Invoke-Expression", text, script_path)
             self.assertNotIn("Write-Host", text, script_path)
+            self.assertNotIn("$psi.FileName = 'sc.exe'", text, script_path)
+            self.assertNotIn("& sc.exe", text, script_path)
+            self.assertNotIn("& icacls.exe", text, script_path)
 
         with open(os.path.join(WINDOWS_SCRIPTS_DIR, "install.ps1"), "r", encoding="utf-8") as f:
             install_text = f.read()
+        self.assertIn("$IcaclsExe", install_text)
         self.assertIn("/inheritance:r", install_text)
         self.assertIn("/setowner", install_text)
         self.assertIn("*S-1-5-32-544", install_text)
@@ -336,7 +343,10 @@ class TestLifecycleScripts(unittest.TestCase):
 
         with open(os.path.join(WINDOWS_SCRIPTS_DIR, "set-key.ps1"), "r", encoding="utf-8") as f:
             set_key_text = f.read()
-        self.assertIn("sc.exe qc", set_key_text)
+        self.assertIn("$IcaclsExe", set_key_text)
+        self.assertIn("$ScExe qc", set_key_text)
+        self.assertIn("[System.IO.File]::Replace(", set_key_text)
+        self.assertIn("[System.IO.File]::Move(", set_key_text)
         self.assertNotIn("Get-Command -Name 'python.exe'", set_key_text)
         self.assertIn("Assert-NoReparsePoint", set_key_text)
         self.assertIn("Get-PathChain", set_key_text)
@@ -353,7 +363,8 @@ class TestLifecycleScripts(unittest.TestCase):
 
         with open(os.path.join(WINDOWS_SCRIPTS_DIR, "uninstall.ps1"), "r", encoding="utf-8") as f:
             uninstall_text = f.read()
-        self.assertIn("sc.exe delete", uninstall_text)
+        self.assertIn("$ScExe delete", uninstall_text)
+        self.assertIn("Assert-NoReparsePoint", uninstall_text)
         self.assertIn("RemoveData", uninstall_text)
 
 
