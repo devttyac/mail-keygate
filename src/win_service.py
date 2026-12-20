@@ -147,7 +147,6 @@ class ServiceController:
         self._status_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._stopped_reported = False
-        self._stop_pending_emitted = False
         self._stop_checkpoint = 0
         self._handler_cb: Any = None
 
@@ -177,7 +176,6 @@ class ServiceController:
             )
             ok = bool(self._advapi32.SetServiceStatus(self._status_handle, ctypes.byref(status)))
             if state == SERVICE_STOP_PENDING:
-                self._stop_pending_emitted = True
                 if check_point > self._stop_checkpoint:
                     self._stop_checkpoint = check_point
             elif state == SERVICE_STOPPED:
@@ -199,7 +197,6 @@ class ServiceController:
                 dwCheckPoint=cp,
                 dwWaitHint=DEFAULT_WAIT_HINT_MS,
             )
-            self._stop_pending_emitted = True
             return bool(self._advapi32.SetServiceStatus(self._status_handle, ctypes.byref(status)))
 
     def handle_control(
