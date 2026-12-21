@@ -26,15 +26,39 @@
 
 `mail-keygate` does not claim to solve every threat class. Review these nine accepted limits before deploying:
 
-- **L1 — Authorized loopback usage and RAM rate-limit state:** Any local process under the interactive user account can invoke authorized profiles on `127.0.0.1:4196`. `_SendRateLimiter` counters live in daemon memory and reset on daemon restart, `set-key.sh` kickstart (which requires `sudo`), or `set-key.ps1` service restart (which requires Administrator). Mitigate by separating `imap_read` and `smtp_send` across distinct profiles, disabling `smtp_send` on interactive profiles, and pinning narrow folder and recipient allowlists.
+- **L1 — Authorized loopback usage and RAM rate-limit state:** By default (when `caller_token_file` is omitted for backwards compatibility), any local process under the interactive user account can invoke authorized profiles on `127.0.0.1:4196`. Opt-in `v1.2.0` per-caller Bearer token authentication (`caller_token_file` + `scripts/enroll-caller.sh` on POSIX or `scripts/windows/enroll-caller.ps1` on Windows) gates individual profiles behind constant-time `Authorization: Bearer <token>` checks (returning `401`/`403`, or `503` fail-closed when the token file is unavailable). `_SendRateLimiter` counters live in daemon memory and reset on daemon restart, `set-key.sh` kickstart (which requires `sudo`), or `set-key.ps1` service restart (which requires Administrator). Mitigate further by separating `imap_read` and `smtp_send` across distinct profiles, disabling `smtp_send` on interactive profiles, and pinning narrow folder and recipient allowlists.
 - **L2 — Root or Administrator/SYSTEM compromise:** OS UID/SID isolation is defeated if an attacker obtains `root` (macOS/Linux) or `Administrator`/`SYSTEM` (Windows). Never run AI agents with `sudo`, passwordless `sudo`, or an elevated Windows Administrator shell.
 - **L3 — Same-host `sudo` or Administrator elevation social engineering:** Installs and upgrades trust reviewed code approved at `sudo` or Windows UAC Administrator elevation. Verify reported SHA-256 fingerprints before approving `install.sh` or `install.ps1`.
-- **L4 — Untrusted email payloads and unencrypted loopback traffic:** Email bodies and headers retrieved via `imap/search` and `imap/fetch` originate from untrusted external senders; clients must apply prompt-injection boundaries and `mail-keygate` enforces byte caps. Loopback HTTP traffic (`127.0.0.1:4196`) never carries stored passwords, but callers must disable ambient proxy variables (`ProxyHandler({})`, as implemented in `MailKeygateClient`) to prevent `HTTP_PROXY`/`ALL_PROXY` redirection.
+- **L4 — Untrusted email payloads and unencrypted loopback traffic:** Email bodies and headers retrieved via `imap/search` and `imap/fetch` originate from untrusted external senders; clients must apply prompt-injection boundaries and `mail-keygate` enforces byte caps. Loopback HTTP traffic (`127.0.0.1:4196`) never carries stored passwords, but callers must disable ambient proxy variables (`ProxyHandler({})`, as implemented in `MailKeygateClient`) to prevent `HTTP_PROXY`/`ALL_PROXY` redirection. If the daemon is stopped, another unprivileged local process could bind the plaintext loopback port and capture an opt-in caller Bearer token sent on a subsequent `POST /v1/profiles/...` request (mitigate by keeping the daemon supervised via `launchd`/`systemd`/SCM and never attaching Bearer tokens to `/health` or `/v1/canary/status`).
 - **L5 — Exact/encoded redaction boundaries:** `redact_secret()` scrubs exact UTF-8, base64, and URL-encoded credential variants. Exotic encodings (such as hex or reversed strings) or truncated substrings are not heuristically matched.
 - **L6 — Daemon and upstream availability dependency:** Mail transport depends on the local daemon (`127.0.0.1:4196`) and upstream TLS ports `993`/`465`. Clients must fail closed rather than falling back to plaintext local credential files.
 - **L7 — Externally leaked credentials:** Host `policies.json` cannot constrain remote logins made using a credential leaked outside the host. `0640 root:_mailgate` (macOS/Linux) and locked `NT SERVICE\mail-keygate` NTFS ACLs (Windows) prevent local interactive-user reads.
 - **L8 — Legacy plaintext key retirement:** During migration from user-readable credential files, plaintext files remain exposed until deleted. Operators must retire legacy plaintext `.key` files immediately after verifying `mail-keygate` operation.
 - **L9 — Interactive elevation posture and platform scope:** On POSIX, `install.sh` and `set-key.sh` run `sudo` interactively under `env -i /bin/bash --noprofile --norc`, printing parent process chains and shell RC timestamps, reading secrets silently (`read -rs`), and running `sudo -k` on exit. On Windows, `scripts/windows/*.ps1` enforce `#Requires -RunAsAdministrator`, reject `%LOCALAPPDATA%` / `WindowsApps` Python interpreters, read secrets via `Read-Host -AsSecureString` with `Marshal::ZeroFreeBSTR`, and apply locale-independent `icacls /inheritance:r` SID grants. Supports macOS (`launchd` + `dscl`), Linux (`systemd` + `useradd`), and Windows (`NT SERVICE\mail-keygate` + NTFS ACLs).
+
+---
+
+## Two Defense Layers: Loopback Binding vs. Same-Host Caller Isolation
+
+Loopback binding and same-host caller authentication solve different threat classes. `mail-keygate` separates them into two distinct walls:
+
+- **Outer Wall (default, always enforced):** Binding exclusively to `127.0.0.1` plus root-owned `/etc/mail-keygate/keys/` (`0640 root:_mailgate` on POSIX; locked NTFS ACLs on Windows) blocks beyond-loopback exposure (`0.0.0.0`, LAN, or internet) and prevents raw SMTP/IMAP credential theft by interactive users.
+- **Inner Wall (opt-in in `v1.2.0`):** Setting `"caller_token_file"` on a profile and provisioning the token with `scripts/enroll-caller.sh` (`0440 _mailgate:<group>` inside a traverse-only, non-listable `0711` directory on POSIX) or `scripts/windows/enroll-caller.ps1` (`SYSTEM:F`, `Administrators:F`, `NT SERVICE\mail-keygate:R`, caller SID:`R` inside a traverse-only `(X)` directory on Windows) enforces constant-time `Authorization: Bearer <token>` validation (`hmac.compare_digest`) before reading any request body, loading mail credentials, or running an action. Unauthenticated local calls from interactive AI coding sessions, stray scripts, or browser-to-localhost/DNS-rebinding requests receive `401 Unauthorized` (with `WWW-Authenticate: Bearer`) or `403 Forbidden`; missing, unreadable, symlinked, or malformed token files fail closed with `503 Service Unavailable` (`caller_auth_unavailable`).
+
+![Local AI Proxy Security: Loopback + Caller Isolation](assets/loopback-caller-isolation.jpg)
+
+**Residual boundaries:**
+- Loopback HTTP remains plaintext (`L4`) unless TLS or Unix domain sockets are deployed in front of or in place of TCP loopback.
+- Same-host bearer tokens isolate callers only across OS account/group boundaries. Interactive sessions running with the same UID or supplementary group as the authorized caller can read that caller's token file; use a dedicated OS service account and group for high-value profiles (especially `smtp_send`).
+- On Windows, the stdlib `O_NOFOLLOW` gap noted under Windows Isolation applies to `caller_token_file` as well, relying on locked NTFS ACLs to prevent reparse-point swaps between `lstat` and open; on POSIX, caller tokens (`0440 _mailgate:<group>`) are owned by the daemon UID (`_mailgate`), so a compromised daemon process owns the token inode and can `chmod` and modify its contents even though it cannot unlink the file from the root-owned `0711` directory.
+
+### References & Whitepapers
+
+1. Norm Hardy (1988), *"The Confused Deputy (or why capabilities might have been invented)"*, *ACM SIGOPS Operating Systems Review* 22(4) — https://www.cap-lore.com/CapTheory/ConfusedDeputy.html
+2. MITRE `CWE-441` — Unintended Proxy or Intermediary / "Confused Deputy" — https://cwe.mitre.org/data/definitions/441.html
+3. MITRE `CWE-306` — Missing Authentication for Critical Function — https://cwe.mitre.org/data/definitions/306.html
+4. Debenedetti et al. (2025), *"Defeating Prompt Injections by Design (CaMeL)"* — https://arxiv.org/abs/2503.18813
+5. OWASP GenAI Security Project — Top 10 for Agentic Applications (`ASI03`: Identity & Privilege Abuse) — https://genai.owasp.org/
 
 ---
 

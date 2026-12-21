@@ -17,6 +17,8 @@ import json
 import os
 import re
 import socket
+import stat
+import unicodedata
 import urllib.error
 import urllib.request
 from typing import Any
@@ -28,6 +30,20 @@ DEFAULT_TIMEOUT = 35
 MIN_TIMEOUT = 5
 MAX_TIMEOUT = 120
 SOCKET_HEADROOM_SECONDS = 5
+MIN_CALLER_TOKEN_LEN = 32
+MAX_CALLER_TOKEN_BYTES = 4096
+MAX_RESP_BYTES = 20 * 1024 * 1024  # 20 MB
+MAX_ERR_BYTES = 65536
+MAX_ERR_CODE_LEN = 64
+MAX_ERR_MSG_LEN = 256
+
+_ANSI_CSI_OSC_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+def _sanitize_error_text(val: str, limit: int) -> str:
+    cleaned = _ANSI_CSI_OSC_RE.sub("", val)
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) not in ("Cc", "Cf"))
+    return cleaned[:limit]
 
 _PROFILE_SEGMENT_RE = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
 
@@ -44,6 +60,10 @@ class MailKeygateError(Exception):
 
 class BadRequestError(MailKeygateError):
     """Raised on HTTP 400 or 413."""
+
+
+class UnauthorizedError(MailKeygateError):
+    """Raised on HTTP 401."""
 
 
 class PolicyRefusedError(MailKeygateError):
@@ -102,6 +122,61 @@ def _validate_timeout(timeout: int) -> int:
     return timeout
 
 
+def _validate_caller_token(token: object) -> str:
+    if not isinstance(token, str) or not token:
+        raise ValueError("caller_token must be a non-empty string")
+    if any(ord(ch) < 33 or ord(ch) > 126 for ch in token):
+        raise ValueError("caller_token must contain printable ASCII characters only (no whitespace or control chars)")
+    if len(token) < MIN_CALLER_TOKEN_LEN:
+        raise ValueError(f"caller_token must be at least {MIN_CALLER_TOKEN_LEN} characters")
+    return token
+
+
+def _read_caller_token_file(path: object) -> str:
+    if not isinstance(path, str) or not path or any(ch in path for ch in ("\r", "\n", "\x00")):
+        raise ValueError("caller_token_file must be a valid non-empty path")
+    lstat_res = os.lstat(path)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    is_reparse = bool(getattr(lstat_res, "st_file_attributes", 0) & reparse_flag)
+    if is_reparse or stat.S_ISLNK(lstat_res.st_mode) or not stat.S_ISREG(lstat_res.st_mode):
+        raise ValueError("caller_token_file must be a regular non-symlink file")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        fstat_res = os.fstat(fd)
+        if not stat.S_ISREG(fstat_res.st_mode):
+            raise ValueError("caller_token_file must be a regular file")
+        if fstat_res.st_size > MAX_CALLER_TOKEN_BYTES:
+            raise ValueError("caller_token_file exceeds maximum size")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            raw_bytes = f.read(MAX_CALLER_TOKEN_BYTES + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw_bytes) > MAX_CALLER_TOKEN_BYTES:
+        raise ValueError("caller_token_file exceeds maximum size")
+    try:
+        text = raw_bytes.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValueError("caller_token_file must contain ASCII characters only") from exc
+    if text.endswith("\r\n"):
+        token = text[:-2]
+    elif text.endswith("\n"):
+        token = text[:-1]
+    else:
+        token = text
+    return _validate_caller_token(token)
+
+
 def _validate_profile_segment(profile: object) -> str:
     if not isinstance(profile, str) or not _PROFILE_SEGMENT_RE.match(profile) or ".." in profile:
         raise ValueError(f"invalid profile identifier: {profile!r}")
@@ -112,11 +187,11 @@ def _map_http_error(exc: urllib.error.HTTPError) -> MailKeygateError:
     status = exc.code
     raw_body = b""
     try:
-        raw_body = exc.read()
+        raw_body = exc.read(MAX_ERR_BYTES + 1)
     except OSError:
         pass
     parsed: dict[str, Any] = {}
-    if raw_body:
+    if raw_body and len(raw_body) <= MAX_ERR_BYTES:
         try:
             obj = json.loads(raw_body.decode("utf-8"))
             if isinstance(obj, dict):
@@ -124,11 +199,17 @@ def _map_http_error(exc: urllib.error.HTTPError) -> MailKeygateError:
         except (UnicodeDecodeError, json.JSONDecodeError):
             pass
 
-    error_code = str(parsed.get("error") or parsed.get("status") or f"http_{status}")
-    message = str(parsed.get("message") or parsed.get("error") or parsed.get("status") or exc.reason or f"HTTP {status}")
+    raw_code = str(parsed.get("error") or parsed.get("status") or f"http_{status}")
+    raw_msg = str(
+        parsed.get("message") or parsed.get("error") or parsed.get("status") or exc.reason or f"HTTP {status}"
+    )
+    error_code = _sanitize_error_text(raw_code, MAX_ERR_CODE_LEN) or f"http_{status}"
+    message = _sanitize_error_text(raw_msg, MAX_ERR_MSG_LEN) or f"HTTP {status}"
 
     if status in (400, 413):
         return BadRequestError(status, error_code, message)
+    if status == 401:
+        return UnauthorizedError(status, error_code, message)
     if status == 403:
         return PolicyRefusedError(status, error_code, message)
     if status == 429:
@@ -157,7 +238,22 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 class MailKeygateClient:
     """Zero-dependency loopback HTTP JSON client for mail-keygate."""
 
-    def __init__(self, port: int | None = None, default_timeout: int = DEFAULT_TIMEOUT) -> None:
+    def __init__(
+        self,
+        port: int | None = None,
+        default_timeout: int = DEFAULT_TIMEOUT,
+        *,
+        caller_token: str | None = None,
+        caller_token_file: str | None = None,
+    ) -> None:
+        if caller_token is not None and caller_token_file is not None:
+            raise ValueError("specify at most one of caller_token or caller_token_file")
+        if caller_token is not None:
+            self._caller_token: str | None = _validate_caller_token(caller_token)
+        elif caller_token_file is not None:
+            self._caller_token = _read_caller_token_file(caller_token_file)
+        else:
+            self._caller_token = None
         self.port = _resolve_client_port(port)
         self.default_timeout = _validate_timeout(default_timeout)
         self.base_url = f"http://127.0.0.1:{self.port}"
@@ -177,6 +273,8 @@ class MailKeygateClient:
         eff_timeout = self.default_timeout if timeout is None else _validate_timeout(timeout)
         url = f"{self.base_url}{path}"
         headers: dict[str, str] = {"Accept": "application/json"}
+        if self._caller_token is not None and method == "POST" and path.startswith("/v1/profiles/"):
+            headers["Authorization"] = f"Bearer {self._caller_token}"
         data: bytes | None = None
         if method == "POST":
             body_obj = {} if payload is None else payload
@@ -187,7 +285,27 @@ class MailKeygateClient:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with self._opener.open(req, timeout=eff_timeout + SOCKET_HEADROOM_SECONDS) as resp:
-                raw = resp.read()
+                raw_cl = resp.headers.get("Content-Length") if resp.headers is not None else None
+                expected_cl: int | None = None
+                if raw_cl is not None:
+                    s_cl = raw_cl.strip()
+                    if s_cl.isascii() and s_cl.isdigit():
+                        expected_cl = int(s_cl)
+                        if expected_cl > MAX_RESP_BYTES:
+                            raise UpstreamMailError(502, "response_too_large", "response exceeds 20 MB cap")
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = resp.read(min(65536, (MAX_RESP_BYTES + 1) - total))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > MAX_RESP_BYTES:
+                        raise UpstreamMailError(502, "response_too_large", "response exceeds 20 MB cap")
+                if expected_cl is not None and total < expected_cl:
+                    raise http.client.IncompleteRead(b"".join(chunks), expected_cl - total)
+                raw = b"".join(chunks)
         except urllib.error.HTTPError as exc:
             raise _map_http_error(exc) from exc
         except http.client.HTTPException as exc:

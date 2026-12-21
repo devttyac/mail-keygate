@@ -1,0 +1,29 @@
+{
+  "port": 4196,
+  "accounts": {
+    "digest-mail": {
+      "username": "digest@example.com",
+      "key_id": "digest-mail",
+      "smtp": {
+        "host": "smtp.example.com",
+        "port": 465
+      }
+    }
+  },
+  "profiles": {
+    "digest-sender": {
+      "account": "digest-mail",
+      "caller_token_file": "digest-agent.token",
+      "smtp_send": {
+        "fixed_from": "digest@example.com",
+        "allowed_recipients": [
+          "recipient@example.net"
+        ],
+        "allow_attachments": false,
+        "max_sends_per_window": 3,
+        "window_seconds": 86400,
+        "default_timeout_seconds": 30
+      }
+    }
+  }
+}
