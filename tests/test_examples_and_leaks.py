@@ -91,6 +91,7 @@ class TestExamplesAndLeaks(unittest.TestCase):
         )
         email_re = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
         allowed_email_domains = {"example.com", "example.net", "example.org"}
+        binary_image_exts = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".ico"}
         skip_dirs = {".git", "__pycache__", ".pytest_cache", ".venv"}
         hits: list[str] = []
         for root, dirs, files in os.walk(REPO_ROOT):
@@ -112,6 +113,8 @@ class TestExamplesAndLeaks(unittest.TestCase):
                     hits.append(f"{rel}: /home/<name>/")
                 if win_path_re.search(content):
                     hits.append(f"{rel}: Windows user profile path")
+                if os.path.splitext(name)[1].lower() in binary_image_exts:
+                    continue
                 is_yml = rel.endswith((".yml", ".yaml"))
                 for lineno, line in enumerate(content.splitlines(), start=1):
                     if "actions/" in line or (is_yml and "uses:" in line):

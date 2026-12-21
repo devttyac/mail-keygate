@@ -19,16 +19,18 @@ if sys.platform == "win32":
     _PROGRAM_DATA = os.environ.get("ProgramData") or r"C:\ProgramData"
     DEFAULT_CONFIG_PATH = os.path.join(_PROGRAM_DATA, "mail-keygate", "policies.json")
     DEFAULT_KEY_DIR = os.path.join(_PROGRAM_DATA, "mail-keygate", "keys")
+    DEFAULT_CALLER_DIR = os.path.join(_PROGRAM_DATA, "mail-keygate", "callers")
 else:
     DEFAULT_CONFIG_PATH = "/etc/mail-keygate/policies.json"
     DEFAULT_KEY_DIR = "/etc/mail-keygate/keys"
+    DEFAULT_CALLER_DIR = "/etc/mail-keygate/callers"
 CANARY_KEY_FILE = "canary.key"
 MAX_CONFIG_BYTES = 1024 * 1024  # 1 MB
 
 ALLOWED_TOP_KEYS = frozenset({"port", "accounts", "profiles"})
 ALLOWED_ACCOUNT_KEYS = frozenset({"username", "key_id", "imap", "smtp"})
 ALLOWED_ENDPOINT_KEYS = frozenset({"host", "port"})
-ALLOWED_PROFILE_KEYS = frozenset({"account", "imap_read", "smtp_send"})
+ALLOWED_PROFILE_KEYS = frozenset({"account", "imap_read", "smtp_send", "caller_token_file"})
 ALLOWED_IMAP_READ_KEYS = frozenset({
     "allowed_folders",
     "allow_any_folder",
@@ -59,6 +61,7 @@ IMAP_TLS_PORT = 993
 SMTP_TLS_PORT = 465
 
 ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
+CALLER_TOKEN_FILENAME_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\.token\Z")
 HOST_LABEL_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 TLD_RE = re.compile(r"\A(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})\Z")
 EMAIL_LOCAL_RE = re.compile(r"\A[A-Za-z0-9.!#$%&'+/=?^_`{|}~-]{1,64}\Z")
@@ -101,6 +104,39 @@ def key_filename(key_id: str) -> str:
     """Validate key_id and return its deterministic key filename (<key_id>.key)."""
     validate_id(key_id, "key_id")
     return f"{key_id}.key"
+
+
+def validate_caller_token_file(value: object, field: str = "caller_token_file") -> str:
+    """Validate optional per-profile caller_token_file strictly.
+
+    Accepts either:
+    - a safe filename matching ``^[a-z0-9][a-z0-9._-]{0,63}\\.token$`` (resolved inside CALLER_DIR), or
+    - a clean normalized absolute path ending in ``.token`` with no ``..`` traversal.
+    """
+    if not isinstance(value, str) or not value:
+        raise ConfigError(f"{field} must be a non-empty string, got: {value!r}")
+    if not value.isascii():
+        raise ConfigError(f"{field} must contain ASCII characters only: {value!r}")
+    if value != value.strip():
+        raise ConfigError(f"{field} must not have leading or trailing whitespace: {value!r}")
+    if _has_control_chars(value):
+        raise ConfigError(f"{field} contains control characters: {value!r}")
+    if ".." in value:
+        raise ConfigError(f"{field} must not contain '..': {value!r}")
+    if "//" in value or value.startswith("\\\\"):
+        raise ConfigError(f"{field} must not contain empty path segments or UNC prefixes: {value!r}")
+    if CALLER_TOKEN_FILENAME_RE.match(value):
+        return value
+    if (
+        os.path.isabs(value)
+        and value.endswith(".token")
+        and len(os.path.basename(value)) > len(".token")
+        and os.path.normpath(value) == value
+    ):
+        return value
+    raise ConfigError(
+        f"{field} must be a safe '<name>.token' filename or clean absolute '.token' path, got: {value!r}"
+    )
 
 
 def validate_hostname(host: object, field: str = "host") -> str:
@@ -418,10 +454,18 @@ def validate_config(data: object) -> dict[str, Any]:
                 f"profile {profile_id!r} must configure at least one of 'imap_read' or 'smtp_send'"
             )
 
+        caller_token_file = None
+        if "caller_token_file" in pentry:
+            caller_token_file = validate_caller_token_file(
+                pentry["caller_token_file"],
+                field=f"profile {profile_id!r} caller_token_file",
+            )
+
         norm_profiles[profile_id] = {
             "account": acc_ref,
             "imap_read": imap_read,
             "smtp_send": smtp_send,
+            "caller_token_file": caller_token_file,
         }
 
     return {"port": port, "accounts": norm_accounts, "profiles": norm_profiles}

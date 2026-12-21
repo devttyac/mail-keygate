@@ -73,6 +73,7 @@ $SrcPyFiles = @(
 $PsFiles = @(
     'install.ps1',
     'set-key.ps1',
+    'enroll-caller.ps1',
     'uninstall.ps1'
 )
 
