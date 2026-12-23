@@ -54,11 +54,11 @@ Loopback binding and same-host caller authentication solve different threat clas
 
 ### References & Whitepapers
 
-1. Norm Hardy (1988), *"The Confused Deputy (or why capabilities might have been invented)"*, *ACM SIGOPS Operating Systems Review* 22(4) — https://www.cap-lore.com/CapTheory/ConfusedDeputy.html
+1. Norm Hardy (1988), *"The Confused Deputy (or why capabilities might have been invented)"*, *ACM SIGOPS Operating Systems Review* 22(4), pp. 36–38 — https://doi.org/10.1145/54289.871709
 2. MITRE `CWE-441` — Unintended Proxy or Intermediary / "Confused Deputy" — https://cwe.mitre.org/data/definitions/441.html
 3. MITRE `CWE-306` — Missing Authentication for Critical Function — https://cwe.mitre.org/data/definitions/306.html
 4. Debenedetti et al. (2025), *"Defeating Prompt Injections by Design (CaMeL)"* — https://arxiv.org/abs/2503.18813
-5. OWASP GenAI Security Project — Top 10 for Agentic Applications (`ASI03`: Identity & Privilege Abuse) — https://genai.owasp.org/
+5. OWASP GenAI Security Project — Top 10 for Agentic Applications (`ASI03`: Identity and Privilege Abuse) — https://genai.owasp.org/agentic-applications-2026/asi03-identity-and-privilege-abuse/
 
 ---
 
